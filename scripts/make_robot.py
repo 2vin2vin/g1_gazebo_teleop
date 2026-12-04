@@ -71,27 +71,104 @@ def build(model_name="g1"):
         if e.tag == "mujoco":
             robot.remove(e)
 
+    # body_joints = []
+    # for j in robot.findall("joint"):
+    #     name = j.get("name")
+    #     if name in FINGERS:  # freeze the finger in its relaxed pose
+    #         j.set("type", "fixed")
+    #         origin = j.find("origin")
+    #         rpy = [float(v) for v in origin.get("rpy", "0 0 0").split()]
+    #         add = [float(v) for v in _rot(j.find("axis").get("xyz"), FINGERS[name]).split()]
+    #         origin.set("rpy", " ".join(f"{a + b:.6f}" for a, b in zip(rpy, add)))  # small angles: fine to add
+    #         for tag in ("axis", "limit"):
+    #             if j.find(tag) is not None:
+    #                 j.remove(j.find(tag))
+    #     elif j.get("type") == "revolute":
+    #         kp, kd, effort = motor(name)
+    #         j.find("limit").set("effort", str(effort))
+    #         ET.SubElement(j, "dynamics", damping=str(kd), friction="0.0")
+    #         body_joints.append((name, kp, effort))
+    #         axis = [abs(float(v)) for v in j.find("axis").get("xyz").split()]
+    #         inertia = robot.find(f"link[@name='{j.find('child').get('link')}']/inertial/inertia")
+    #         for key, a in zip(("ixx", "iyy", "izz"), axis):
+    #             inertia.set(key, str(float(inertia.get(key)) + ARMATURE * (a * a + (1 - a * a) / 2)))
     body_joints = []
+    finger_joints = []
+
     for j in robot.findall("joint"):
+
         name = j.get("name")
-        if name in FINGERS:  # freeze the finger in its relaxed pose
-            j.set("type", "fixed")
-            origin = j.find("origin")
-            rpy = [float(v) for v in origin.get("rpy", "0 0 0").split()]
-            add = [float(v) for v in _rot(j.find("axis").get("xyz"), FINGERS[name]).split()]
-            origin.set("rpy", " ".join(f"{a + b:.6f}" for a, b in zip(rpy, add)))  # small angles: fine to add
-            for tag in ("axis", "limit"):
-                if j.find(tag) is not None:
-                    j.remove(j.find(tag))
+
+        # -----------------------------------------
+        # FINGER JOINTS: keep them movable
+        # -----------------------------------------
+        if name in FINGERS:
+
+            if j.get("type") == "revolute":
+
+                limit = j.find("limit")
+                effort = float(limit.get("effort", "5.0"))
+
+                # Keep original URDF position limits.
+                # Add a little damping for stable finger movement.
+                dynamics = j.find("dynamics")
+
+                if dynamics is None:
+                    dynamics = ET.SubElement(j, "dynamics")
+
+                dynamics.set("damping", "0.1")
+                dynamics.set("friction", "0.0")
+
+                finger_joints.append((name, effort))
+
+        # -----------------------------------------
+        # BODY JOINTS: preserve original walking
+        # -----------------------------------------
         elif j.get("type") == "revolute":
+
             kp, kd, effort = motor(name)
+
             j.find("limit").set("effort", str(effort))
-            ET.SubElement(j, "dynamics", damping=str(kd), friction="0.0")
-            body_joints.append((name, kp, effort))
-            axis = [abs(float(v)) for v in j.find("axis").get("xyz").split()]
-            inertia = robot.find(f"link[@name='{j.find('child').get('link')}']/inertial/inertia")
+
+            ET.SubElement(
+                j,
+                "dynamics",
+                damping=str(kd),
+                friction="0.0"
+            )
+
+            body_joints.append((name, kp, kd, effort))
+
+            # IMPORTANT:
+            # Restore rotor inertia used by the original
+            # walking-policy simulation.
+            axis = [
+                abs(float(v))
+                for v in j.find("axis").get("xyz").split()
+            ]
+
+            child_link = j.find("child").get("link")
+
+            inertia = robot.find(
+                f"link[@name='{child_link}']/inertial/inertia"
+            )
+
+            if inertia is None:
+                raise RuntimeError(
+                    f"Missing inertia for child link of {name}: {child_link}"
+                )
+
             for key, a in zip(("ixx", "iyy", "izz"), axis):
-                inertia.set(key, str(float(inertia.get(key)) + ARMATURE * (a * a + (1 - a * a) / 2)))
+
+                old_value = float(inertia.get(key))
+
+                inertia.set(
+                    key,
+                    str(
+                        old_value
+                        + ARMATURE * (a * a + (1 - a * a) / 2)
+                    )
+                )
 
     for side in ("left", "right"):
         foot = robot.find(f"link[@name='{side}_ankle_roll_link']")
@@ -110,14 +187,66 @@ def build(model_name="g1"):
     ET.SubElement(s, "always_on").text = "1"
     ET.SubElement(s, "update_rate").text = "200"
     ET.SubElement(s, "topic").text = f"/{model_name}/imu"
-
+    
     plugins = ET.SubElement(robot, "gazebo")
-    for name, kp, effort in body_joints:
-        p = ET.SubElement(plugins, "plugin", filename="gz-sim-joint-position-controller-system",
-                          name="gz::sim::systems::JointPositionController")
-        for tag, val in (("joint_name", name), ("topic", f"/{model_name}/{name}/cmd"), ("p_gain", str(kp+170)),
-                         ("i_gain", 0.0), ("d_gain", str(kd)), ("cmd_max", effort), ("cmd_min", -effort)):
+
+    # -----------------------------------------
+    # BODY CONTROLLERS
+    # Preserve original walking gains
+    # -----------------------------------------
+
+    for name, kp, kd, effort in body_joints:
+
+        p = ET.SubElement(
+            plugins,
+            "plugin",
+            filename="gz-sim-joint-position-controller-system",
+            name="gz::sim::systems::JointPositionController"
+        )
+
+        for tag, val in (
+            ("joint_name", name),
+            ("topic", f"/{model_name}/{name}/cmd"),
+            ("p_gain", str(kp + 170)),
+            ("i_gain", "0.0"),
+            ("d_gain", str(kd)),
+            ("cmd_max", str(effort)),
+            ("cmd_min", str(-effort))
+        ):
             ET.SubElement(p, tag).text = str(val)
+
+    # -----------------------------------------
+    # FINGER CONTROLLERS
+    # Separate gains from walking motors
+    # -----------------------------------------
+
+    for name, effort in finger_joints:
+
+        p = ET.SubElement(
+            plugins,
+            "plugin",
+            filename="gz-sim-joint-position-controller-system",
+            name="gz::sim::systems::JointPositionController"
+        )
+
+        for tag, val in (
+            ("joint_name", name),
+            ("topic", f"/{model_name}/{name}/cmd"),
+            ("p_gain", "8.0"),
+            ("i_gain", "0.0"),
+            ("d_gain", "0.5"),
+            ("cmd_max", str(effort)),
+            ("cmd_min", str(-effort))
+        ):
+            ET.SubElement(p, tag).text = str(val)
+
+    # plugins = ET.SubElement(robot, "gazebo")
+    # for name, kp,kd, effort in body_joints:
+    #     p = ET.SubElement(plugins, "plugin", filename="gz-sim-joint-position-controller-system",
+    #                       name="gz::sim::systems::JointPositionController")
+    #     for tag, val in (("joint_name", name), ("topic", f"/{model_name}/{name}/cmd"), ("p_gain", str(kp+170)),
+    #                      ("i_gain", 0.0), ("d_gain", str(kd)), ("cmd_max", effort), ("cmd_min", -effort)):
+    #         ET.SubElement(p, tag).text = str(val)
     p = ET.SubElement(plugins, "plugin", filename="gz-sim-joint-state-publisher-system",
                       name="gz::sim::systems::JointStatePublisher")
     ET.SubElement(p, "topic").text = f"/{model_name}/joint_states"
@@ -127,7 +256,19 @@ def build(model_name="g1"):
                      ("odom_publish_frequency", 50), ("odom_topic", f"/{model_name}/odom"),
                      ("tf_topic", f"/{model_name}/tf")):
         ET.SubElement(p, tag).text = str(val)
-    return ET.tostring(robot, encoding="unicode"), [n for n, _, _ in body_joints]
+        all_joints = (
+        [name for name, _, _, _ in body_joints]
+        + [name for name, _ in finger_joints]
+    )
+
+    print(
+        f"Body joints: {len(body_joints)}, "
+        f"Finger joints: {len(finger_joints)}",
+        file=sys.stderr
+    )
+
+    return ET.tostring(robot, encoding="unicode"), all_joints
+    # return ET.tostring(robot, encoding="unicode"), [n for n, _, _, _ in body_joints]
 
 
 if __name__ == "__main__":
