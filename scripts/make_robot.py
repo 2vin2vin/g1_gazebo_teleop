@@ -65,33 +65,19 @@ def build(model_name="g1"):
     tree = ET.parse(URDF)
     robot = tree.getroot()
     robot.set("name", model_name)
+    TOOL_URDF = os.path.join(ROOT, "description", "power_tool.urdf")
+
+    # Power tool mounting relative to right_hand_palm_link.
+    # Tune these values after viewing the robot in Gazebo.
+    TOOL_MOUNT_XYZ = "0.22 0 0"
+    TOOL_MOUNT_RPY = "0 0 0"
+
     for m in robot.iter("mesh"):
         m.set("filename", "file://" + os.path.join(MESHES, os.path.basename(m.get("filename"))))
     for e in list(robot):
         if e.tag == "mujoco":
             robot.remove(e)
 
-    # body_joints = []
-    # for j in robot.findall("joint"):
-    #     name = j.get("name")
-    #     if name in FINGERS:  # freeze the finger in its relaxed pose
-    #         j.set("type", "fixed")
-    #         origin = j.find("origin")
-    #         rpy = [float(v) for v in origin.get("rpy", "0 0 0").split()]
-    #         add = [float(v) for v in _rot(j.find("axis").get("xyz"), FINGERS[name]).split()]
-    #         origin.set("rpy", " ".join(f"{a + b:.6f}" for a, b in zip(rpy, add)))  # small angles: fine to add
-    #         for tag in ("axis", "limit"):
-    #             if j.find(tag) is not None:
-    #                 j.remove(j.find(tag))
-    #     elif j.get("type") == "revolute":
-    #         kp, kd, effort = motor(name)
-    #         j.find("limit").set("effort", str(effort))
-    #         ET.SubElement(j, "dynamics", damping=str(kd), friction="0.0")
-    #         body_joints.append((name, kp, effort))
-    #         axis = [abs(float(v)) for v in j.find("axis").get("xyz").split()]
-    #         inertia = robot.find(f"link[@name='{j.find('child').get('link')}']/inertial/inertia")
-    #         for key, a in zip(("ixx", "iyy", "izz"), axis):
-    #             inertia.set(key, str(float(inertia.get(key)) + ARMATURE * (a * a + (1 - a * a) / 2)))
     body_joints = []
     finger_joints = []
 
@@ -170,6 +156,80 @@ def build(model_name="g1"):
                     )
                 )
 
+        # --------------------------------------------------
+    
+    # POWER TOOL: merge into G1 and attach to right palm
+    # --------------------------------------------------
+
+    if not os.path.isfile(TOOL_URDF):
+        raise FileNotFoundError(f"Power tool URDF not found: {TOOL_URDF}")
+
+    tool_tree = ET.parse(TOOL_URDF)
+    tool_robot = tool_tree.getroot()
+
+    # Check that tool link and joint names do not conflict with G1.
+    existing_links = {
+        link.get("name") for link in robot.findall("link")
+    }
+    existing_joints = {
+        joint.get("name") for joint in robot.findall("joint")
+    }
+
+    tool_links = tool_robot.findall("link")
+    tool_joints = tool_robot.findall("joint")
+
+    for link in tool_links:
+        name = link.get("name")
+        if name in existing_links:
+            raise RuntimeError(f"Duplicate link name: {name}")
+
+    for joint in tool_joints:
+        name = joint.get("name")
+        if name in existing_joints:
+            raise RuntimeError(f"Duplicate joint name: {name}")
+
+    # Add tool links.
+    for link in tool_links:
+        robot.append(link)
+
+    # Add tool's internal joints.
+    for joint in tool_joints:
+        robot.append(joint)
+
+    # Attach tool base to the G1 right palm.
+    mount = ET.Element(
+        "joint",
+        {
+            "name": "power_tool_mount_joint",
+            "type": "fixed"
+        }
+    )
+
+    ET.SubElement(
+        mount, "parent",
+        {"link": "right_hand_palm_link"}
+    )
+
+    ET.SubElement(
+        mount, "child",
+        {"link": "tool_base_link"}
+    )
+
+    ET.SubElement(
+        mount, "origin",
+        {
+            "xyz": TOOL_MOUNT_XYZ,
+            "rpy": TOOL_MOUNT_RPY
+        }
+    )
+
+    robot.append(mount)
+
+    print(
+        "Attached power_tool to right_hand_palm_link",
+        file=sys.stderr
+    )
+    
     for side in ("left", "right"):
         foot = robot.find(f"link[@name='{side}_ankle_roll_link']")
         for c in foot.findall("collision"):
@@ -240,35 +300,45 @@ def build(model_name="g1"):
         ):
             ET.SubElement(p, tag).text = str(val)
 
-    # plugins = ET.SubElement(robot, "gazebo")
-    # for name, kp,kd, effort in body_joints:
-    #     p = ET.SubElement(plugins, "plugin", filename="gz-sim-joint-position-controller-system",
-    #                       name="gz::sim::systems::JointPositionController")
-    #     for tag, val in (("joint_name", name), ("topic", f"/{model_name}/{name}/cmd"), ("p_gain", str(kp+170)),
-    #                      ("i_gain", 0.0), ("d_gain", str(kd)), ("cmd_max", effort), ("cmd_min", -effort)):
-    #         ET.SubElement(p, tag).text = str(val)
-    p = ET.SubElement(plugins, "plugin", filename="gz-sim-joint-state-publisher-system",
-                      name="gz::sim::systems::JointStatePublisher")
+    p = ET.SubElement(
+        plugins,
+        "plugin",
+        filename="gz-sim-joint-state-publisher-system",
+        name="gz::sim::systems::JointStatePublisher"
+    )
     ET.SubElement(p, "topic").text = f"/{model_name}/joint_states"
-    p = ET.SubElement(plugins, "plugin", filename="gz-sim-odometry-publisher-system",
-                      name="gz::sim::systems::OdometryPublisher")
-    for tag, val in (("odom_frame", "odom"), ("robot_base_frame", "pelvis"), ("dimensions", 3),
-                     ("odom_publish_frequency", 50), ("odom_topic", f"/{model_name}/odom"),
-                     ("tf_topic", f"/{model_name}/tf")):
+
+    p = ET.SubElement(
+        plugins,
+        "plugin",
+        filename="gz-sim-odometry-publisher-system",
+        name="gz::sim::systems::OdometryPublisher"
+    )
+
+    for tag, val in (
+        ("odom_frame", "odom"),
+        ("robot_base_frame", "pelvis"),
+        ("dimensions", 3),
+        ("odom_publish_frequency", 50),
+        ("odom_topic", f"/{model_name}/odom"),
+        ("tf_topic", f"/{model_name}/tf")
+    ):
         ET.SubElement(p, tag).text = str(val)
-        all_joints = (
+
+    # Include all actuated G1 joints in the launch bridge.
+    all_joints = (
         [name for name, _, _, _ in body_joints]
         + [name for name, _ in finger_joints]
     )
 
     print(
         f"Body joints: {len(body_joints)}, "
-        f"Finger joints: {len(finger_joints)}",
+        f"Finger joints: {len(finger_joints)}, "
+        f"Tool attached: yes",
         file=sys.stderr
     )
 
     return ET.tostring(robot, encoding="unicode"), all_joints
-    # return ET.tostring(robot, encoding="unicode"), [n for n, _, _, _ in body_joints]
 
 
 if __name__ == "__main__":

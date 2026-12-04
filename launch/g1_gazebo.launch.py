@@ -18,6 +18,9 @@ from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
+from launch.actions import RegisterEventHandler
+from launch.event_handlers import OnProcessExit
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 import make_robot  # noqa: E402
@@ -31,6 +34,8 @@ def launch_setup(context):
     fd, urdf_file = tempfile.mkstemp(prefix="g1_gazebo_", suffix=".urdf")
     with os.fdopen(fd, "w") as f:
         f.write(urdf)
+    # tool_urdf = os.path.join(ROOT, "description", "power_tool.urdf")
+
     world = LaunchConfiguration("world").perform(context)
     gui = LaunchConfiguration("gui").perform(context).lower() == "true"
     bridge = ["/clock@rosgraph_msgs/msg/Clock[gz.msgs.Clock",
@@ -57,8 +62,20 @@ def launch_setup(context):
                             "-p", "use_sim_time:=true", "-p", f"urdf_file:={urdf_file}", "-p", f"world:={WORLD_NAME}"],
                        output="screen",
                        condition=IfCondition(LaunchConfiguration("walker"))),
+    #     ExecuteProcess(
+    #     cmd=[
+    #         "gz", "service",
+    #         "-s", f"/world/{WORLD_NAME}/create",
+    #         "--reqtype", "gz.msgs.EntityFactory",
+    #         "--reptype", "gz.msgs.Boolean",
+    #         "--timeout", "60000",
+    #         "--req",
+    #         f'sdf_filename: "{tool_urdf}" name: "power_tool" '
+    #         'pose: {position: {x: 0, y: 0, z: 1}}'
+    #     ],
+    #     output="screen"
+    # )
     ]
-
 
 def generate_launch_description():
     return LaunchDescription([

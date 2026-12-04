@@ -1,0 +1,98 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="power_tool_gun">
+
+  <!-- Tool Base / Pistol Grip -->
+  <link name="tool_base_link">
+    <visual>
+      <origin xyz="0 0 0.06" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.05 0.04 0.12"/>
+      </geometry>
+      <material name="dark_grey">
+        <color rgba="0.2 0.2 0.2 1.0"/>
+      </material>
+    </visual>
+    <!-- <collision>
+      <origin xyz="0 0 0.06" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.055 0.045 0.125"/>
+      </geometry>
+    </collision> -->
+    <inertial>
+      <mass value="0.8"/>
+      <origin xyz="0 0 0.06" rpy="0 0 0"/>
+      <inertia ixx="0.001" ixy="0" ixz="0" iyy="0.001" iyz="0" izz="0.0005"/>
+    </inertial>
+  </link>
+
+  <!-- Motor Housing (Barrel) -->
+  <joint name="barrel_joint" type="fixed">
+    <parent link="tool_base_link"/>
+    <child link="tool_barrel_link"/>
+    <origin xyz="0.03 0 0.13" rpy="0 1.5708 0"/>
+  </joint>
+
+  <link name="tool_barrel_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <cylinder radius="0.035" length="0.16"/>
+      </geometry>
+      <material name="tool_yellow">
+        <color rgba="0.9 0.7 0.0 1.0"/>
+      </material>
+    </visual>
+    <!-- <collision>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <cylinder radius="0.038" length="0.165"/>
+      </geometry>
+    </collision> -->
+    <inertial>
+      <mass value="0.6"/>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <inertia ixx="0.0015" ixy="0" ixz="0" iyy="0.0015" iyz="0" izz="0.0004"/>
+    </inertial>
+  </link>
+
+  <!-- Rotating Chuck / Bit -->
+  <joint name="chuck_joint" type="continuous">
+    <parent link="tool_barrel_link"/>
+    <child link="tool_chuck_link"/>
+    <origin xyz="0 0 0.08" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+  </joint>
+
+  <link name="tool_chuck_link">
+    <visual>
+      <origin xyz="0 0 0.03" rpy="0 0 0"/>
+      <geometry>
+        <cylinder radius="0.015" length="0.06"/>
+      </geometry>
+      <material name="steel">
+        <color rgba="0.7 0.7 0.75 1.0"/>
+      </material>
+    </visual>
+    <!-- <collision>
+      <origin xyz="0 0 0.03" rpy="0 0 0"/>
+      <geometry>
+        <cylinder radius="0.018" length="0.065"/>
+      </geometry>
+    </collision> -->
+    <inertial>
+      <mass value="0.15"/>
+      <origin xyz="0 0 0.03" rpy="0 0 0"/>
+      <inertia ixx="0.0001" ixy="0" ixz="0" iyy="0.0001" iyz="0" izz="0.00005"/>
+    </inertial>
+  </link>
+
+  <!-- Tool Center Point (TCP) for Motion Planning -->
+  <joint name="tcp_joint" type="fixed">
+    <parent link="tool_chuck_link"/>
+    <child link="tool_tcp"/>
+    <origin xyz="0 0 0.06" rpy="0 0 0"/>
+  </joint>
+
+  <link name="tool_tcp"/>
+
+</robot>
