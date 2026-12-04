@@ -232,7 +232,7 @@ def build(model_name="g1"):
         for tag, val in (
             ("joint_name", name),
             ("topic", f"/{model_name}/{name}/cmd"),
-            ("p_gain", "8.0"),
+            ("p_gain", "100.0"),
             ("i_gain", "0.0"),
             ("d_gain", "0.5"),
             ("cmd_max", str(effort)),
