@@ -560,11 +560,43 @@
   </joint>
 
   <!-- d435 -->
-  <link name="d435_link"></link>
+  <!-- Intel RealSense D435 -->
+  <link name="d435_link">
+      <visual>
+          <origin xyz="0 0 0" rpy="0 0 0"/>
+          <geometry>
+              <box size="0.09 0.025 0.025"/>
+          </geometry>
+          <material name="camera_black">
+              <color rgba="0.1 0.1 0.1 1.0"/>
+          </material>
+      </visual>
+  </link>
+
   <joint name="d435_joint" type="fixed">
-    <origin xyz="0.0576235 0.01753 0.42987" rpy="0 0.8307767239493009 0"/>
-    <parent link="torso_link"/>
-    <child link="d435_link"/>
+      <origin xyz="0.0576235 0.01753 0.42987"
+              rpy="0 0.8307767239493009 0"/>
+      <parent link="torso_link"/>
+      <child link="d435_link"/>
+  </joint>
+
+  <!-- D435 Optical Frame -->
+  <link name="d435_color_optical_frame"/>
+
+  <joint name="d435_color_optical_joint" type="fixed">
+      <origin xyz="0 0 0"
+              rpy="-1.57079632679 0 -1.57079632679"/>
+      <parent link="d435_link"/>
+      <child link="d435_color_optical_frame"/>
+  </joint>
+
+  <link name="d435_depth_optical_frame"/>
+
+  <joint name="d435_depth_optical_joint" type="fixed">
+      <origin xyz="0 0 0"
+              rpy="-1.57079632679 0 -1.57079632679"/>
+      <parent link="d435_link"/>
+      <child link="d435_depth_optical_frame"/>
   </joint>
 
   <!-- mid360 -->
@@ -1382,4 +1414,38 @@
       </geometry>
     </collision>
   </link>
+  <!-- Gazebo Harmonic RealSense D435 RGB-D Camera -->
+<gazebo reference="d435_link">
+
+    <sensor name="d435_rgbd" type="rgbd_camera">
+
+        <pose>0 0 0 0 0 0</pose>
+
+        <always_on>true</always_on>
+        <update_rate>30</update_rate>
+        <visualize>true</visualize>
+
+        <topic>/d435</topic>
+
+        <camera>
+            <horizontal_fov>1.211</horizontal_fov>
+
+            <image>
+                <width>640</width>
+                <height>480</height>
+            </image>
+
+            <clip>
+                <near>0.1</near>
+                <far>10.0</far>
+            </clip>
+
+            <optical_frame_id>d435_color_optical_frame</optical_frame_id>
+        </camera>
+
+        <gz_frame_id>d435_link</gz_frame_id>
+
+    </sensor>
+
+</gazebo>
 </robot>
