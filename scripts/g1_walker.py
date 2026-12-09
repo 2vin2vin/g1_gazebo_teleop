@@ -21,6 +21,11 @@ import os
 import subprocess
 import threading
 import time
+
+# before numpy: its OpenBLAS otherwise runs every small matrix product of the policy on all cores, which took ~17
+# cores here, starved Gazebo and delayed the policy's commands
+for _v in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_v, "1")
             
 import numpy as np
 import rclpy
@@ -59,7 +64,9 @@ CMD_LIMITS = ((-0.5, 1.0), (-0.4, 0.4), (-1.0, 1.0))  # vx, vy, wz: the training
 CMD_TIMEOUT_S = 1.0  # teleop_twist_keyboard publishes per key press; stop if commands stop
 # The policy balances from the first tick, as it did from the first step of every training episode; a passive
 # stance hold first just lets the weak PD gains fold up under the robot's weight.
-RATE_HZ, STAND_S = 50.0, 2.0
+# 1 s: long enough to land and bend into the stance; the passive stance then slowly tips forward (after 2 s often
+# past what the policy recovers from, which is what made respawned robots fall again and again)
+RATE_HZ, STAND_S = 50.0, 1.0
 FALL_TILT = 1.0  # rad
 SPAWN_Z = 0.80
 GZ_TIMEOUT_MS = "60000"  # spawning loads the 49 meshes, which takes several seconds
@@ -76,6 +83,8 @@ class G1Walker(Node):
         super().__init__("g1_walker")
         self.urdf_file = self.declare_parameter("urdf_file", "").value
         self.world = self.declare_parameter("world", "g1_world").value
+        # pelvis mounted on the world (launch fixed_base:=true): no balancing, just hold the stance
+        self.fixed_base = bool(self.declare_parameter("fixed_base", False).value)
         self.pose2d, self.respawning = (0.0, 0.0, 0.0), False
         self.model, self.spawns = "g1", 0  # Gazebo entity name; the topics don't depend on it
         d = np.load(POLICY, allow_pickle=False)
@@ -85,14 +94,19 @@ class G1Walker(Node):
         self.create_subscription(Imu, "/g1/imu", self.on_imu, qos_profile_sensor_data)
         self.create_subscription(Twist, "/cmd_vel", self.on_cmd, 10)
         self.create_subscription(Odometry, "/g1/odom", self.on_odom, 10)
+        # arm targets from another node (e.g. power_tool_task.py); an empty message hands the arms back
+        self.arm_override = {}
+        self.create_subscription(JointState, "/g1/arm_targets", self.on_arm_targets, 10)
         self.q = self.dq = self.quat = self.gyro = None
         self.cmd, self.last_cmd = np.zeros(3), None
         self.action, self.history = np.zeros(len(ACTION_IDS)), None
         self.start, self.fallen = None, False
+        self.fallen_model = self.respawned_for = None
         self.hold = DEFAULT.copy()
         self.hold[ARM_IDS] = 0.0  # arms hang down, as in training
         self.create_timer(1.0 / RATE_HZ, self.tick)
-        self.get_logger().info("waiting for /g1/joint_states and /g1/imu from Gazebo")
+        self.get_logger().info("fixed base: holding the stance (no walking policy)" if self.fixed_base
+                               else "waiting for /g1/joint_states and /g1/imu from Gazebo")
 
     def on_joints(self, m):
         idx = {n: i for i, n in enumerate(m.name)}
@@ -100,6 +114,10 @@ class G1Walker(Node):
             return
         self.q = np.array([m.position[idx[n]] for n in BODY_JOINTS])
         self.dq = np.array([m.velocity[idx[n]] for n in BODY_JOINTS]) if m.velocity else np.zeros(len(BODY_JOINTS))
+
+    def on_arm_targets(self, m):
+        self.arm_override = {n: p for n, p in zip(m.name, m.position) if n in BODY_JOINTS
+                             and BODY_JOINTS.index(n) in ARM_IDS}
 
     def on_imu(self, m):
         # Gazebo keeps publishing a removed robot's IMU, frozen; frame_id ("<model>/pelvis/imu") tells them apart
@@ -129,16 +147,19 @@ class G1Walker(Node):
 
 
             for _ in range(100):
-                if not self.model_exists("g1"):
+                if not self.model_exists(self.model):
                     break
                 time.sleep(0.1)
 
-            if self.model_exists("g1"):
-                self.get_logger().error("Old g1 model was not removed; cannot respawn")
+            if self.model_exists(self.model):
+                self.get_logger().error(f"Old {self.model} model was not removed; cannot respawn")
                 self.respawning = False
                 return
 
-            self.model = "g1"
+            # a new name: Gazebo keeps publishing a removed robot's IMU (frozen, fallen), and on_imu tells the
+            # robots apart by the model name in the IMU frame_id
+            self.spawns += 1
+            self.model = f"g1_{self.spawns}"
             self.quat = None  # wait for the new robot's IMU
             subprocess.run(gz + ["-s", f"/world/{self.world}/create", "--reqtype", "gz.msgs.EntityFactory", "--req",
                                  f'sdf_filename: "{self.urdf_file}" name: "{self.model}" pose: {{position: {{x: {x} '
@@ -162,6 +183,12 @@ class G1Walker(Node):
             pub.publish(Float64(data=float(t)))
 
     def tick(self):
+        if self.fixed_base:  # legs and waist hold the stance; arms hang (or follow /g1/arm_targets)
+            targets = self.hold.copy()
+            for n, p in self.arm_override.items():
+                targets[BODY_JOINTS.index(n)] = p
+            self.publish(targets)
+            return
         if self.q is None or self.quat is None:
             return
         now = self.get_clock().now()
@@ -186,15 +213,18 @@ class G1Walker(Node):
             )
         if np.arccos(np.clip(-gravity[2], -1, 1)) > FALL_TILT:
             if not self.fallen:
+                self.fallen_model = self.model
                 self.get_logger().warn("fell over" + ("; respawning it where it fell" if self.urdf_file else ""))
-                if self.urdf_file:
-                    self.respawning = True
-                    threading.Thread(target=self.respawn, daemon=True).start()
             self.fallen = True
+            # once per fallen robot; one that falls while the previous respawn is still finishing is replaced next
+            if self.urdf_file and not self.respawning and self.respawned_for != self.model:
+                self.respawned_for, self.respawning = self.model, True
+                threading.Thread(target=self.respawn, daemon=True).start()
             return
-        if self.respawning:
-            return
-        if self.fallen:  # upright again: a fresh robot, so start the policy afresh
+        if self.fallen and self.urdf_file and self.model == self.fallen_model:
+            return  # the fallen robot's IMU, upright for a moment: wait for the new robot
+        if self.fallen:  # upright again: a fresh robot, so start afresh. Right away, as for the first robot: waiting
+            # for the respawn thread to finish (1-2 s) leaves the new robot standing passively until it tips over
             self.fallen, self.history, self.action, self.start = False, None, np.zeros(len(ACTION_IDS)), now
             return
         if self.last_cmd is None or (now - self.last_cmd).nanoseconds > CMD_TIMEOUT_S * 1e9:
@@ -214,6 +244,8 @@ class G1Walker(Node):
 
         targets = self.hold.copy()
         targets[ACTION_IDS] = DEFAULT[ACTION_IDS] + ACTION_SCALE * self.action
+        for n, p in self.arm_override.items():
+            targets[BODY_JOINTS.index(n)] = p
 
         # Print policy output and final joint targets once per second
         if not hasattr(self, "debug_count"):

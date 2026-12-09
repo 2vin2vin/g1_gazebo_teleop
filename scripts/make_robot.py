@@ -161,74 +161,74 @@ def build(model_name="g1"):
     # POWER TOOL: merge into G1 and attach to right palm
     # --------------------------------------------------
 
-    if not os.path.isfile(TOOL_URDF):
-        raise FileNotFoundError(f"Power tool URDF not found: {TOOL_URDF}")
+    # if not os.path.isfile(TOOL_URDF):
+    #     raise FileNotFoundError(f"Power tool URDF not found: {TOOL_URDF}")
 
-    tool_tree = ET.parse(TOOL_URDF)
-    tool_robot = tool_tree.getroot()
+    # tool_tree = ET.parse(TOOL_URDF)
+    # tool_robot = tool_tree.getroot()
 
-    # Check that tool link and joint names do not conflict with G1.
-    existing_links = {
-        link.get("name") for link in robot.findall("link")
-    }
-    existing_joints = {
-        joint.get("name") for joint in robot.findall("joint")
-    }
+    # # Check that tool link and joint names do not conflict with G1.
+    # existing_links = {
+    #     link.get("name") for link in robot.findall("link")
+    # }
+    # existing_joints = {
+    #     joint.get("name") for joint in robot.findall("joint")
+    # }
 
-    tool_links = tool_robot.findall("link")
-    tool_joints = tool_robot.findall("joint")
+    # tool_links = tool_robot.findall("link")
+    # tool_joints = tool_robot.findall("joint")
 
-    for link in tool_links:
-        name = link.get("name")
-        if name in existing_links:
-            raise RuntimeError(f"Duplicate link name: {name}")
+    # for link in tool_links:
+    #     name = link.get("name")
+    #     if name in existing_links:
+    #         raise RuntimeError(f"Duplicate link name: {name}")
 
-    for joint in tool_joints:
-        name = joint.get("name")
-        if name in existing_joints:
-            raise RuntimeError(f"Duplicate joint name: {name}")
+    # for joint in tool_joints:
+    #     name = joint.get("name")
+    #     if name in existing_joints:
+    #         raise RuntimeError(f"Duplicate joint name: {name}")
 
-    # Add tool links.
-    for link in tool_links:
-        robot.append(link)
+    # # Add tool links.
+    # for link in tool_links:
+    #     robot.append(link)
 
-    # Add tool's internal joints.
-    for joint in tool_joints:
-        robot.append(joint)
+    # # Add tool's internal joints.
+    # for joint in tool_joints:
+    #     robot.append(joint)
 
-    # Attach tool base to the G1 right palm.
-    mount = ET.Element(
-        "joint",
-        {
-            "name": "power_tool_mount_joint",
-            "type": "fixed"
-        }
-    )
+    # # Attach tool base to the G1 right palm.
+    # mount = ET.Element(
+    #     "joint",
+    #     {
+    #         "name": "power_tool_mount_joint",
+    #         "type": "fixed"
+    #     }
+    # )
 
-    ET.SubElement(
-        mount, "parent",
-        {"link": "right_hand_palm_link"}
-    )
+    # ET.SubElement(
+    #     mount, "parent",
+    #     {"link": "right_hand_palm_link"}
+    # )
 
-    ET.SubElement(
-        mount, "child",
-        {"link": "tool_base_link"}
-    )
+    # ET.SubElement(
+    #     mount, "child",
+    #     {"link": "tool_base_link"}
+    # )
 
-    ET.SubElement(
-        mount, "origin",
-        {
-            "xyz": TOOL_MOUNT_XYZ,
-            "rpy": TOOL_MOUNT_RPY
-        }
-    )
+    # ET.SubElement(
+    #     mount, "origin",
+    #     {
+    #         "xyz": TOOL_MOUNT_XYZ,
+    #         "rpy": TOOL_MOUNT_RPY
+    #     }
+    # )
 
-    robot.append(mount)
+    # robot.append(mount)
 
-    print(
-        "Attached power_tool to right_hand_palm_link",
-        file=sys.stderr
-    )
+    # print(
+    #     "Attached power_tool to right_hand_palm_link",
+    #     file=sys.stderr
+    # )
     
     for side in ("left", "right"):
         foot = robot.find(f"link[@name='{side}_ankle_roll_link']")
@@ -267,7 +267,7 @@ def build(model_name="g1"):
         for tag, val in (
             ("joint_name", name),
             ("topic", f"/{model_name}/{name}/cmd"),
-            ("p_gain", str(kp + 170)),
+            ("p_gain", str(kp + 200)),
             ("i_gain", "0.0"),
             ("d_gain", str(kd)),
             ("cmd_max", str(effort)),
