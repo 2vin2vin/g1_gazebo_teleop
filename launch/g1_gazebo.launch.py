@@ -60,8 +60,8 @@ def launch_setup(context):
               "/g1/tf@tf2_msgs/msg/TFMessage[gz.msgs.Pose_V",
               "/d435/image@sensor_msgs/msg/Image[gz.msgs.Image",
               "/d435/depth_image@sensor_msgs/msg/Image[gz.msgs.Image",
-              "/d435/camera_info@sensor_msgs/msg/CameraInfo[gz.msgs.CameraInfo"
-              "/d435/points@sensor_msgs/msg/PointCloud2[gz.msgs.PointCloudPacked",]
+              "/d435/camera_info@sensor_msgs/msg/CameraInfo[gz.msgs.CameraInfo",
+              "/d435/points@sensor_msgs/msg/PointCloud2[gz.msgs.PointCloudPacked"]
     bridge += [f"/g1/{j}/cmd@std_msgs/msg/Float64]gz.msgs.Double" for j in joints]
     # screw-and-nut mechanism on table c1 (model screw_nut_mechanism in the world file)
     bridge += ["/screw/drive_vel@std_msgs/msg/Float64]gz.msgs.Double",

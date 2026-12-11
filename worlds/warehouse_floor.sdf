@@ -78,8 +78,8 @@
          world -(fixed)- screw_base (plate, pillar, nut) -(prismatic screw_slide_joint, x)- screw_carriage
                -(revolute screw_spin_joint, x)- screw_link
          slide = 0: screw half inserted (its middle in the nut); slide > 0: IN (head towards the nut).
-         spin > 0 is clockwise seen from the head. The screw is turned by torque only (the power tool through its bit,
-         or the manual drive of scripts/screw_controller.py); the thread is enforced by the ScrewToolSystem plugin
+         spin > 0 is clockwise seen from the head. The screw is turned by torque only: the power tool's hex socket over
+         its hex head (physical contacts), or the manual drive of scripts/screw_controller.py; the thread is enforced by the ScrewToolSystem plugin
          below: slide = pitch * spin / (2 pi) every physics step. The spin joint's friction is the thread friction
          that holds the screw when nothing turns it.
          Links of one model do not collide with each other (self_collide off), so the screw passes through the nut;
@@ -120,6 +120,28 @@
           </geometry>
           <material><ambient>0.75 0.75 0.78 1</ambient><diffuse>0.75 0.75 0.78 1</diffuse><specular>0.6 0.6 0.6 1</specular></material>
         </visual>
+        <!-- ArUco marker DICT_4X4_50, id 0, 0.03 m square (black border included), facing -x (towards the robot and
+             the screw head). Fixed to screw_base, so it never moves: its centre is exactly 0.08 m straight above the
+             nut centre (this model's origin, on the screw axis): marker centre = (3.00, 2.00, 1.13) in the world.
+             Marker axes (OpenCV/ArUco pose convention): x = world -y, y = world +z, z (out of the marker) = world -x.
+             A white backing plate standing on the nut gives the 7.5 mm white quiet zone around it. Both are self-lit
+             (emissive): the sun shines towards -x, so this face never gets direct light.
+             Texture: worlds/materials/textures/aruco_4x4_50_id0.png (resolved relative to this file). -->
+        <collision name="aruco_backing_collision"><pose>0.002 0 0.0651 0 0 0</pose><geometry><box><size>0.004 0.045 0.0748</size></box></geometry></collision>
+        <visual name="aruco_backing_visual"><pose>0.002 0 0.0651 0 0 0</pose><geometry><box><size>0.004 0.045 0.0748</size></box></geometry>
+          <material><ambient>1 1 1 1</ambient><diffuse>1 1 1 1</diffuse><specular>0 0 0 1</specular><emissive>0.8 0.8 0.8 1</emissive></material></visual>
+        <visual name="aruco_marker_visual">
+          <pose>-0.0005 0 0.08 0 0 0</pose>
+          <geometry><box><size>0.001 0.03 0.03</size></box></geometry>
+          <material>
+            <diffuse>1 1 1 1</diffuse><specular>0 0 0 1</specular><emissive>1 1 1 1</emissive>
+            <pbr><metal>
+              <albedo_map>materials/textures/aruco_4x4_50_id0.png</albedo_map>
+              <emissive_map>materials/textures/aruco_4x4_50_id0.png</emissive_map>
+              <roughness>1</roughness><metalness>0</metalness>
+            </metal></pbr>
+          </material>
+        </visual>
       </link>
 
       <!-- carries the slide; the screw spins on it -->
@@ -140,7 +162,7 @@
         </axis>
       </joint>
 
-      <!-- 0.30 m rod, 12 mm radius, head at the -x end (its face, where the bit drives it, at x = -0.162).
+      <!-- 0.30 m rod, 12 mm radius, hex head at the -x end (its face, where the socket bottoms out, at x = -0.162).
            ixx includes the drive train (2e-3 kg m^2), which keeps the 1 kHz torque coupling stable. -->
       <link name="screw_link">
         <inertial>
@@ -150,18 +172,28 @@
         <collision name="rod_collision"><pose>0 0 0 0 1.5707963 0</pose><geometry><cylinder><radius>0.012</radius><length>0.30</length></cylinder></geometry></collision>
         <visual name="rod_visual"><pose>0 0 0 0 1.5707963 0</pose><geometry><cylinder><radius>0.012</radius><length>0.30</length></cylinder></geometry>
           <material><ambient>0.55 0.57 0.6 1</ambient><diffuse>0.55 0.57 0.6 1</diffuse><specular>0.7 0.7 0.7 1</specular></material></visual>
-        <!-- a stripe along the rod and a slot in the head make the rotation visible -->
+        <!-- a stripe along the rod and a mark on the head make the rotation visible -->
         <visual name="stripe_visual"><pose>0 0 0.0115 0 0 0</pose><geometry><box><size>0.29 0.004 0.002</size></box></geometry>
           <material><ambient>0.9 0.2 0.1 1</ambient><diffuse>0.9 0.2 0.1 1</diffuse></material></visual>
-        <!-- frictionless: the bit turns the screw only through the plugin's engagement, never by rubbing -->
-        <!-- the head collides as a box with the same flat face (x = -0.162): a clean normal for the bit's point
-             contact (cylinder end on cylinder end gives sideways normals in DART). Frictionless, like the bit: the
-             torque goes only through the plugin's gated engagement, never by rubbing -->
-        <collision name="head_collision"><pose>-0.156 0 0 0 0 0</pose><geometry><box><size>0.012 0.040 0.040</size></box></geometry>
+        <!-- hex head, 32 mm across flats, 12 mm thick, its face (where the socket bottoms out) at x = -0.162.
+             Collision: three boxes 32 x 18.5 mm turned 0 / 60 / 120 deg about the axis, whose union is the hexagon
+             (DART has no prism shape). Flat normals at 0, 60, 120 ... deg from the screw link's +y.
+             The power tool's hex socket fits over it and turns it through these contacts: real physics, no
+             torque from the plugin. Frictionless: the drive is the form fit of the hexagons (normal forces on the
+             flats), and the socket slides freely along the axis as the screw advances. -->
+        <collision name="head_collision_0"><pose>-0.156 0 0 0.0000000 0 0</pose><geometry><box><size>0.012 0.032 0.01848</size></box></geometry>
           <surface><friction><ode><mu>0</mu><mu2>0</mu2></ode></friction></surface></collision>
-        <visual name="head_visual"><pose>-0.156 0 0 0 1.5707963 0</pose><geometry><cylinder><radius>0.022</radius><length>0.012</length></cylinder></geometry>
-          <material><ambient>0.45 0.47 0.5 1</ambient><diffuse>0.45 0.47 0.5 1</diffuse></material></visual>
-        <visual name="slot_visual"><pose>-0.1625 0 0 0 0 0</pose><geometry><box><size>0.002 0.036 0.005</size></box></geometry>
+        <collision name="head_collision_1"><pose>-0.156 0 0 1.0471976 0 0</pose><geometry><box><size>0.012 0.032 0.01848</size></box></geometry>
+          <surface><friction><ode><mu>0</mu><mu2>0</mu2></ode></friction></surface></collision>
+        <collision name="head_collision_2"><pose>-0.156 0 0 2.0943951 0 0</pose><geometry><box><size>0.012 0.032 0.01848</size></box></geometry>
+          <surface><friction><ode><mu>0</mu><mu2>0</mu2></ode></friction></surface></collision>
+        <visual name="head_visual">
+          <pose>-0.162 0 0 0 1.5707963 0</pose>
+          <geometry><polyline><point>0.01848 0.00000</point><point>0.00924 0.01600</point><point>-0.00924 0.01600</point><point>-0.01848 0.00000</point><point>-0.00924 -0.01600</point><point>0.00924 -0.01600</point><height>0.012</height></polyline></geometry>
+          <material><ambient>0.45 0.47 0.5 1</ambient><diffuse>0.45 0.47 0.5 1</diffuse><specular>0.6 0.6 0.6 1</specular></material>
+        </visual>
+        <!-- a mark across the face along +y: shows the head's rotation -->
+        <visual name="head_mark_visual"><pose>-0.1625 0 0 0 0 0</pose><geometry><box><size>0.002 0.026 0.004</size></box></geometry>
           <material><ambient>0.1 0.1 0.1 1</ambient><diffuse>0.1 0.1 0.1 1</diffuse></material></visual>
       </link>
 
@@ -187,9 +219,9 @@
 
     <!-- Cordless power screwdriver standing on its battery on table c1, barrel pointing +x (along the screw), within
          reach of the G1's right hand. Modelled on description/power_tool.urdf (pistol grip, motor barrel, chuck),
-         with a battery base so it stands, a rotating chuck with a bit, and its frames:
+         with a battery base so it stands, a rotating chuck with a hex socket, and its frames:
            grasp_frame     middle of the handle (the plugin attaches the tool to the palm only near it)
-           tool_tip_frame  end of the bit, axis +x of the chuck
+           tool_tip_frame  bottom of the socket (where the head face rests), axis +x of the chuck
          Model frame = bottom of the battery. -->
     <model name="power_tool">
       <pose>2.70 1.80 0.8005 0 0 0</pose>
@@ -227,28 +259,63 @@
         <child>tool_barrel_link</child>
       </joint>
 
-      <!-- chuck turns about +x; the bit is part of it (bit_collision is the contact surface with the screw head) -->
+      <!-- chuck turns about +x, driven by the motor: a DC motor's torque-speed line on chuck_joint from the
+           plugin, torque = 0.25 * (w_cmd - w) N m (1.6 N m stall at 1 rev/s). It carries a 1/2"-drive-style hex socket that fits over the screw's hex head
+           (32 mm across flats): the socket turns the head through physical contacts only.
+             x 0.000-0.050  chuck body, 36 mm diameter
+             x 0.050-0.075  socket shank
+             x 0.075-0.080  socket bottom (socket_bottom): the head face rests on it, at x = 0.08 = tool_tip_frame
+             x 0.080-0.092  six walls (socket_wall_0..5): a hex hole 36 mm across flats (2 mm clearance a side,
+                            about +-17 deg of play), 4 mm thick, flat normals at 0, 60, 120 ... deg from the chuck's +y
+           The socket's collisions are frictionless, like the head: it slides on and off along the axis freely and
+           drives only by the form fit. -->
       <link name="tool_chuck_link">
         <pose>0.11 0 0.175 0 0 0</pose>
         <inertial>
-          <pose>0.035 0 0 0 0 0</pose>
-          <mass>0.07</mass>
-          <inertia><ixx>2e-5</ixx><iyy>3e-5</iyy><izz>3e-5</izz><ixy>0</ixy><ixz>0</ixz><iyz>0</iyz></inertia>
+          <pose>0.04 0 0 0 0 0</pose>
+          <mass>0.08</mass>
+          <!-- ixx includes the motor's geared drive train (5e-4 kg m^2): keeps the plugin's 1 kHz motor torque
+               loop stable (motor_gain * dt / ixx = 0.5); iyy, izz as small as a valid inertia allows -->
+          <inertia><ixx>5e-4</ixx><iyy>2.6e-4</iyy><izz>2.6e-4</izz><ixy>0</ixy><ixz>0</ixz><iyz>0</iyz></inertia>
         </inertial>
-        <collision name="chuck_collision"><pose>0.03 0 0 0 1.5707963 0</pose><geometry><cylinder><radius>0.015</radius><length>0.06</length></cylinder></geometry></collision>
-        <visual name="chuck_visual"><pose>0.03 0 0 0 1.5707963 0</pose><geometry><cylinder><radius>0.015</radius><length>0.06</length></cylinder></geometry>
+        <collision name="chuck_collision"><pose>0.025 0 0 0 1.5707963 0</pose><geometry><cylinder><radius>0.018</radius><length>0.05</length></cylinder></geometry></collision>
+        <visual name="chuck_visual"><pose>0.025 0 0 0 1.5707963 0</pose><geometry><cylinder><radius>0.018</radius><length>0.05</length></cylinder></geometry>
           <material><ambient>0.7 0.7 0.75 1</ambient><diffuse>0.7 0.7 0.75 1</diffuse><specular>0.6 0.6 0.6 1</specular></material></visual>
-        <visual name="chuck_mark_visual"><pose>0.03 0 0.0145 0 0 0</pose><geometry><box><size>0.055 0.004 0.002</size></box></geometry>
+        <visual name="chuck_mark_visual"><pose>0.025 0 0.0175 0 0 0</pose><geometry><box><size>0.045 0.004 0.002</size></box></geometry>
           <material><ambient>0.1 0.1 0.1 1</ambient><diffuse>0.1 0.1 0.1 1</diffuse></material></visual>
-        <!-- the bit's contact: a sphere at its tip (touches the head face at x = 0.09, the tool_tip_frame) -->
-        <collision name="bit_collision"><pose>0.086 0 0 0 0 0</pose><geometry><sphere><radius>0.004</radius></sphere></geometry>
+        <collision name="socket_shank_collision"><pose>0.0625 0 0 0 1.5707963 0</pose><geometry><cylinder><radius>0.014</radius><length>0.025</length></cylinder></geometry></collision>
+        <visual name="socket_shank_visual"><pose>0.0625 0 0 0 1.5707963 0</pose><geometry><cylinder><radius>0.014</radius><length>0.025</length></cylinder></geometry>
+          <material><ambient>0.3 0.3 0.33 1</ambient><diffuse>0.3 0.3 0.33 1</diffuse><specular>0.7 0.7 0.7 1</specular></material></visual>
+        <collision name="socket_bottom"><pose>0.0775 0 0 0 0 0</pose><geometry><box><size>0.005 0.040 0.040</size></box></geometry>
           <surface><friction><ode><mu>0</mu><mu2>0</mu2></ode></friction></surface></collision>
-        <visual name="bit_visual"><pose>0.075 0 0 0 1.5707963 0</pose><geometry><cylinder><radius>0.004</radius><length>0.03</length></cylinder></geometry>
-          <material><ambient>0.25 0.25 0.28 1</ambient><diffuse>0.25 0.25 0.28 1</diffuse></material></visual>
-        <visual name="bit_blade_visual"><pose>0.0885 0 0 0 0 0</pose><geometry><box><size>0.003 0.011 0.0025</size></box></geometry>
-          <material><ambient>0.25 0.25 0.28 1</ambient><diffuse>0.25 0.25 0.28 1</diffuse></material></visual>
+        <visual name="socket_bottom_visual"><pose>0.0775 0 0 0 0 0</pose><geometry><box><size>0.005 0.040 0.040</size></box></geometry>
+          <material><ambient>0.3 0.3 0.33 1</ambient><diffuse>0.3 0.3 0.33 1</diffuse><specular>0.7 0.7 0.7 1</specular></material></visual>
+        <collision name="socket_wall_0"><pose>0.086 0.02000 0.00000 0.0000000 0 0</pose><geometry><box><size>0.012 0.004 0.02540</size></box></geometry>
+          <surface><friction><ode><mu>0</mu><mu2>0</mu2></ode></friction></surface></collision>
+        <visual name="socket_wall_0_visual"><pose>0.086 0.02000 0.00000 0.0000000 0 0</pose><geometry><box><size>0.012 0.004 0.02540</size></box></geometry>
+          <material><ambient>0.3 0.3 0.33 1</ambient><diffuse>0.3 0.3 0.33 1</diffuse><specular>0.7 0.7 0.7 1</specular></material></visual>
+        <collision name="socket_wall_1"><pose>0.086 0.01000 0.01732 1.0471976 0 0</pose><geometry><box><size>0.012 0.004 0.02540</size></box></geometry>
+          <surface><friction><ode><mu>0</mu><mu2>0</mu2></ode></friction></surface></collision>
+        <visual name="socket_wall_1_visual"><pose>0.086 0.01000 0.01732 1.0471976 0 0</pose><geometry><box><size>0.012 0.004 0.02540</size></box></geometry>
+          <material><ambient>0.3 0.3 0.33 1</ambient><diffuse>0.3 0.3 0.33 1</diffuse><specular>0.7 0.7 0.7 1</specular></material></visual>
+        <collision name="socket_wall_2"><pose>0.086 -0.01000 0.01732 2.0943951 0 0</pose><geometry><box><size>0.012 0.004 0.02540</size></box></geometry>
+          <surface><friction><ode><mu>0</mu><mu2>0</mu2></ode></friction></surface></collision>
+        <visual name="socket_wall_2_visual"><pose>0.086 -0.01000 0.01732 2.0943951 0 0</pose><geometry><box><size>0.012 0.004 0.02540</size></box></geometry>
+          <material><ambient>0.3 0.3 0.33 1</ambient><diffuse>0.3 0.3 0.33 1</diffuse><specular>0.7 0.7 0.7 1</specular></material></visual>
+        <collision name="socket_wall_3"><pose>0.086 -0.02000 0.00000 3.1415927 0 0</pose><geometry><box><size>0.012 0.004 0.02540</size></box></geometry>
+          <surface><friction><ode><mu>0</mu><mu2>0</mu2></ode></friction></surface></collision>
+        <visual name="socket_wall_3_visual"><pose>0.086 -0.02000 0.00000 3.1415927 0 0</pose><geometry><box><size>0.012 0.004 0.02540</size></box></geometry>
+          <material><ambient>0.3 0.3 0.33 1</ambient><diffuse>0.3 0.3 0.33 1</diffuse><specular>0.7 0.7 0.7 1</specular></material></visual>
+        <collision name="socket_wall_4"><pose>0.086 -0.01000 -0.01732 4.1887902 0 0</pose><geometry><box><size>0.012 0.004 0.02540</size></box></geometry>
+          <surface><friction><ode><mu>0</mu><mu2>0</mu2></ode></friction></surface></collision>
+        <visual name="socket_wall_4_visual"><pose>0.086 -0.01000 -0.01732 4.1887902 0 0</pose><geometry><box><size>0.012 0.004 0.02540</size></box></geometry>
+          <material><ambient>0.3 0.3 0.33 1</ambient><diffuse>0.3 0.3 0.33 1</diffuse><specular>0.7 0.7 0.7 1</specular></material></visual>
+        <collision name="socket_wall_5"><pose>0.086 0.01000 -0.01732 5.2359878 0 0</pose><geometry><box><size>0.012 0.004 0.02540</size></box></geometry>
+          <surface><friction><ode><mu>0</mu><mu2>0</mu2></ode></friction></surface></collision>
+        <visual name="socket_wall_5_visual"><pose>0.086 0.01000 -0.01732 5.2359878 0 0</pose><geometry><box><size>0.012 0.004 0.02540</size></box></geometry>
+          <material><ambient>0.3 0.3 0.33 1</ambient><diffuse>0.3 0.3 0.33 1</diffuse><specular>0.7 0.7 0.7 1</specular></material></visual>
       </link>
-      <frame name="tool_tip_frame" attached_to="tool_chuck_link"><pose>0.09 0 0 0 0 0</pose></frame>
+      <frame name="tool_tip_frame" attached_to="tool_chuck_link"><pose>0.08 0 0 0 0 0</pose></frame>
       <joint name="chuck_joint" type="revolute">
         <parent>tool_barrel_link</parent>
         <child>tool_chuck_link</child>
@@ -260,13 +327,15 @@
       </joint>
     </model>
 
-    <!-- Thread coupling, tool contact / alignment / engagement, torque transmission and the grasp joint:
+    <!-- Thread coupling, the motor (a torque on the chuck joint), socket contact / seating / hex phase reporting and the
+         grasp joint (the socket turns the head by physics; the plugin adds no torque between them):
          plugins/screw_tool/ScrewToolSystem.cc (the launch builds it and puts it on GZ_SIM_SYSTEM_PLUGIN_PATH) -->
     <plugin filename="ScrewToolSystem" name="screw_tool::ScrewToolSystem">
       <screw_model>screw_nut_mechanism</screw_model>
       <slide_joint>screw_slide_joint</slide_joint>
       <spin_joint>screw_spin_joint</spin_joint>
       <screw_link>screw_link</screw_link>
+      <!-- collision name prefixes: every head_collision* of the screw link, every socket* of the chuck link -->
       <head_collision>head_collision</head_collision>
       <head_face>-0.162 0 0</head_face>
       <screw_axis>1 0 0</screw_axis>
@@ -278,8 +347,9 @@
       <tool_body_link>tool_barrel_link</tool_body_link>
       <chuck_link>tool_chuck_link</chuck_link>
       <chuck_joint>chuck_joint</chuck_joint>
-      <bit_collision>bit_collision</bit_collision>
-      <tip_offset>0.09 0 0</tip_offset>
+      <socket_collision>socket</socket_collision>
+      <hex_sides>6</hex_sides>
+      <tip_offset>0.08 0 0</tip_offset>
       <tool_axis>1 0 0</tool_axis>
       <grasp_frame>0 0 0.09</grasp_frame>
       <robot_model>g1</robot_model>
@@ -289,15 +359,18 @@
       <palm_offset>0.0415 -0.003 0</palm_offset>
       <palm_to_grasp>0.11 0.045 0</palm_to_grasp>
       <grasp_max_dist>0.05</grasp_max_dist>
-      <lateral_tolerance>0.006</lateral_tolerance>
+      <!-- seated (status aligned / engaged): socket coaxial with the screw, the head at least 6 mm into the 12 mm
+           socket. Lateral 4 mm: the 2 mm clearance plus the measurement slack (a seated socket cannot go further) -->
+      <lateral_tolerance>0.004</lateral_tolerance>
       <angle_tolerance_deg>6</angle_tolerance_deg>
       <axial_tolerance>0.006</axial_tolerance>
       <contact_debounce>0.1</contact_debounce>
       <engage_delay>0.1</engage_delay>
-      <drive_gain>0.5</drive_gain>
-      <max_torque>1.5</max_torque>
       <manual_gain>0.5</manual_gain>
       <manual_max_torque>1.5</manual_max_torque>
+      <!-- the tool's motor on chuck_joint: torque = clamp(motor_gain * (commanded - chuck speed), +-motor_max_torque) -->
+      <motor_gain>0.25</motor_gain>
+      <motor_max_torque>2.0</motor_max_torque>
     </plugin>
     <plugin filename="gz-sim-sensors-system"
         name="gz::sim::systems::Sensors">

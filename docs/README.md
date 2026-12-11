@@ -15,6 +15,7 @@ docs/                                   g1_gazebo_teleop/
 ├── worlds/                             worlds/
 │   ├── README.md
 │   └── warehouse_floor.sdf.md          warehouse_floor.sdf
+│                                       materials/textures/ (ArUco marker image)
 ├── plugins/                            plugins/
 │   ├── README.md
 │   └── screw_tool/                     screw_tool/

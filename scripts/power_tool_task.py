@@ -5,8 +5,9 @@ Commands on /task/command (std_msgs/String, case-insensitive):
   START TASK            the whole sequence: walk, pick up, align, engage, screw in, screw out, withdraw, put back
   WALK TO TABLE         plan a collision-free path (A* around the known crates/tables and walls) and walk it
   PICK UP POWER TOOL    reach, open hand, move around the handle, close, attach (grasp joint), lift
-  ALIGN WITH SCREW      bring the bit onto the screw axis, a few centimetres short of the head
-  ENGAGE TOOL           approach slowly along the axis until the bit touches the head and the alignment holds
+  ALIGN WITH SCREW      bring the hex socket onto the screw axis, a few centimetres short of the hex head
+  ENGAGE TOOL           turn the chuck until the socket's hexagon lines up with the head's, then push the socket
+                        onto the head along the axis (jogging the motor if the rim lands on the head face)
   SCREW IN [rev/s]      run the tool clockwise (drives the screw in); follows the head as it moves
   SCREW OUT [rev/s]     run it anticlockwise
   SET TOOL SPEED <rev/s>
@@ -19,9 +20,10 @@ What does what:
   arm                IK on Unitree's URDF (g1_arm_kinematics.py), closed-loop on the measured palm / tool-tip poses
                      from the ScrewToolSystem plugin, sent to the walker's /g1/arm_targets
   hand               the Dex3 finger position controllers (/g1/<finger>/cmd)
-  grasp / contact /  the ScrewToolSystem Gazebo plugin: grasp joint (/power_tool/grasp), bit-head contact and
-  torque transfer    alignment checks, and the torque that turns the screw (/power_tool/motor); its status is on
-                     /power_tool/status and the poses on /power_tool/poses
+  grasp / contact /  the ScrewToolSystem Gazebo plugin: grasp joint (/power_tool/grasp), the motor (a torque on
+  motor              the chuck joint, /power_tool/motor), socket-head contact, seating and hex phase; its
+                     status is on /power_tool/status and the poses on /power_tool/poses
+  torque transfer    physics only: the socket's walls push on the head's flats
 Status: /task/state (std_msgs/String).
 """
 import heapq
@@ -61,6 +63,8 @@ FINGERS_CLOSED = {"right_hand_index_0_joint": 0.5, "right_hand_index_1_joint": 0
                   "right_hand_middle_1_joint": 0.5, "right_hand_thumb_0_joint": 0.0,
                   "right_hand_thumb_1_joint": -0.5, "right_hand_thumb_2_joint": -0.5}
 PALM_TO_GRASP = np.array([0.11, 0.045, 0.0])  # handle centre in the palm frame (same as the plugin's palm_to_grasp)
+SOCKET_DEPTH = 0.012  # the hex socket's walls past its bottom (tool_tip_frame): the head goes this far in
+DRIVE_STANDOFF = 0.002  # socket bottom this far off the head face while driving (the head 10 mm in)
 ARM_REST = np.array([0.0, -0.2, 0.0, 0.8, 0.0, 0.0, 0.0])   # comfortable posture, used as IK seed / null space
 # right arm tucked: hand low at the side (Unitree's default stance arm). The walker's own arm hold (all zero) points
 # the forearm forward at table height, which near the table puts the hand over the table top and next to the tool.
@@ -144,7 +148,7 @@ class PowerToolTask(Node):
         self.tool_speed = p("tool_speed", 1.0)        # rev/s
         self.screw_travel = p("screw_travel", 0.03)   # m driven in, then out, by START TASK
         # slide range the right arm can follow the head over from the staging spot (past +0.06 the elbow is straight
-        # and the bit slips off the head); SCREW IN / OUT stop at these
+        # and the socket slips off the head); SCREW IN / OUT stop at these
         self.reach_in = p("screw_reach_in", 0.05)
         self.reach_out = p("screw_reach_out", -0.05)
         self.walk_speed = p("walk_speed", 0.3)        # m/s
@@ -461,7 +465,7 @@ class PowerToolTask(Node):
         return p, R, R[:, 0]  # head face centre, orientation, axis (+x of the screw link)
 
     def tip_target(self, standoff):
-        """tip on the screw axis, `standoff` metres before the head face (negative = pressing in), bit coaxial and
+        """tip on the screw axis, `standoff` metres before the head face (negative = pressing in), socket coaxial and
         the tool upright (its z as close to world up as the axis allows: handle down).
 
         The screw link's own orientation must not be used for the roll: it turns with the screw, and the arm would
@@ -479,7 +483,7 @@ class PowerToolTask(Node):
         """one tick of closed loop on the measured tool tip: on the screw axis, `standoff` before the head face.
 
         P + slow, bounded I on the tip error; the I part (across the axis and in rotation) takes out the steady sag
-        of the wrist under the tool's weight (its motors are 5 Nm). Along the axis it is P only, so a bit held
+        of the wrist under the tool's weight (its motors are 5 Nm). Along the axis it is P only, so a socket held
         against the head presses lightly instead of winding up and skidding off. Returns the (position, rotation)
         error."""
         self.check_upright()
@@ -490,7 +494,7 @@ class PowerToolTask(Node):
         e_ax = e_p.dot(ax)
         e_lat = e_p - ax * e_ax
         self.tip_ip = np.clip(self.tip_ip + 0.04 * e_lat, -0.03, 0.03)
-        if self.tool.get("contact") != "1":  # along the axis only until the bit touches: then it just presses
+        if self.tool.get("contact") != "1":  # along the axis only until the socket touches: then it just presses
             self.tip_ia = float(np.clip(self.tip_ia + 0.04 * e_ax, -0.01, 0.01))
         self.tip_ir = np.clip(self.tip_ir + 0.04 * e_r, -0.15, 0.15)
         c_r = 0.3 * e_r + self.tip_ir
@@ -681,44 +685,76 @@ class PowerToolTask(Node):
         yield from self.move_palm(p_palm, R_palm, speed=0.06, tol=0.03, rot_tol=0.15)
         p_palm, R_palm = self.palm_for_tip(p, R)
         yield from self.move_palm(p_palm, R_palm, speed=0.04, tol=0.02, rot_tol=0.1)
-        self.info = "PHASE 3 POSITIONING: aligning the bit with the screw axis"
+        # onto the axis 45 mm back first (the socket's rim, 12 mm ahead of the tip, then clears the head by 33 mm,
+        # more than the arm ever swings while settling: the 50 mm wide socket must not catch on the side of the
+        # head), then in along the axis to 30 mm
+        self.info = "PHASE 3 POSITIONING: aligning the socket with the screw axis"
+        try:
+            yield from self.servo_tip(0.045, tip_tol=0.005, settle=0.3)
+        except Abort:
+            # still swinging about the axis: start the integrators afresh and give it one more go
+            self.tip_ip, self.tip_ir, self.tip_ia = np.zeros(3), np.zeros(3), 0.0
+            self.info = "PHASE 3 POSITIONING: aligning the socket with the screw axis (second try)"
+            yield from self.servo_tip(0.045, tip_tol=0.005, settle=0.3)
         yield from self.servo_tip(0.03)
         t = self.tool
-        self.info = (f"PHASE 3 POSITIONING: aligned, bit {float(t['axial']) * 1000:.0f} mm from the head, "
+        self.info = (f"PHASE 3 POSITIONING: aligned, socket {float(t['axial']) * 1000 - SOCKET_DEPTH * 1000:.0f} mm from the head, "
                      f"lateral {float(t['lateral']) * 1000:.1f} mm, angle {float(t['angle_deg']):.1f} deg")
 
+    def index_socket(self, standoff, tol_deg=3.0, timeout=6.0):
+        """turn the chuck slowly until the socket's hexagon lines up with the head's (plugin's phase_deg), holding
+        the tool on the axis at `standoff`"""
+        for _ in range(int(timeout * RATE)):
+            ph = math.radians(float(self.tool.get("phase_deg", 0.0)))
+            if abs(ph) < math.radians(tol_deg):
+                break
+            # + motor turns the socket + about the axis, which increases the phase
+            self.set_motor(float(np.clip(-4.0 * ph, -1.5, 1.5)))
+            yield from self._servo_once(standoff)
+        self.set_motor(0.0)
+        yield from self._servo_once(standoff)
+
     def engage(self):
+        """push the hex socket onto the hex head: line the hexagons up, then advance along the axis until the head
+        is seated in the socket (plugin: engaged). If the rim lands on the head face (phase off), jog the motor
+        both ways while pressing lightly, so the socket drops on, like a real socket being fitted."""
         yield from self.wait_for_data()
         if self.tool.get("attached") != "1":
             raise Abort("not holding the tool")
         self.set_motor(0.0)
         for attempt in range(3):
-            yield from self.servo_tip(0.03)
-            self.info = "PHASE 4 CONTACT: approaching the head slowly"
+            yield from self.servo_tip(0.03, tip_tol=0.002)
+            self.info = "PHASE 4 CONTACT: lining the socket up with the hex head"
+            yield from self.index_socket(0.03)
+            self.info = "PHASE 4 CONTACT: pushing the socket onto the head"
             standoff = 0.03
-            while standoff > -0.004:
+            while standoff > -0.003 and self.tool.get("engaged") != "1":
                 standoff -= 0.005 / RATE  # 5 mm/s along the axis, staying on it
                 yield from self._servo_once(standoff)
-                if self.tool.get("contact") == "1":
+            jog = 0
+            for k in range(int(4 * RATE)):  # the tip trails the ramp; the rim may sit on the face: jog the motor
+                if self.tool.get("engaged") == "1":
                     break
-            for _ in range(int(2 * RATE)):  # the tip trails the ramp a little: give it time to arrive
-                if self.tool.get("contact") == "1":
-                    break
-                yield from self._servo_once(-0.004)
-            if self.tool.get("contact") != "1":
-                self.info = "PHASE 4 CONTACT: no contact, retrying"
-                continue
-            # press lightly (2 mm past the face: the arm is compliant) and check the alignment holds
-            for _ in range(int(2 * RATE)):
+                on_rim = self.tool.get("contact") == "1" and float(self.tool.get("axial", 1)) > 0.006
+                if on_rim:
+                    jog += 1
+                    self.set_motor(0.8 if (jog // RATE) % 2 == 0 else -0.8)
+                else:
+                    self.set_motor(0.0)
+                yield from self._servo_once(-0.003)
+            self.set_motor(0.0)
+            # sit on the head, pressing lightly (2 mm past the face: the arm is compliant), and check it holds
+            for _ in range(int(1.5 * RATE)):
                 yield from self._servo_once(-0.002)
             t = self.tool
-            if t.get("contact") == "1" and t.get("aligned") == "1":
-                self.info = (f"PHASE 4 CONTACT: bit on the head, lateral {float(t['lateral']) * 1000:.1f} mm, "
-                             f"angle {float(t['angle_deg']):.1f} deg: ready to drive")
+            if t.get("engaged") == "1":
+                self.info = (f"PHASE 4 CONTACT: socket on the head, {SOCKET_DEPTH * 1000 - float(t['axial']) * 1000:.1f} mm "
+                             f"deep, lateral {float(t['lateral']) * 1000:.1f} mm, angle {float(t['angle_deg']):.1f} deg: "
+                             f"ready to drive")
                 return
-            self.info = f"PHASE 4 CONTACT: contact but not aligned (attempt {attempt + 1}), backing off"
+            self.info = f"PHASE 4 CONTACT: socket not seated (attempt {attempt + 1}), backing off"
             yield from self.servo_tip(0.03, tip_tol=0.005)
-        raise Abort("could not establish an aligned contact")
+        raise Abort("could not fit the socket onto the head")
 
     def _servo_once(self, standoff):
         """one tick of tip servoing at the standoff (no completion check)"""
@@ -726,10 +762,13 @@ class PowerToolTask(Node):
         yield
 
     def screw(self, direction, travel):
-        """run the tool; the hand follows the head (pressing 2 mm). Stops on STOP TOOL, travel done, or lost contact."""
+        """run the tool; the socket turns the head (physics), the hand follows the head, holding the socket bottom
+        2 mm off the head face (the head stays 10 mm deep in the socket; pressing on it would only add friction
+        and slow the motor). Stops on
+        STOP TOOL, travel done, or the socket coming off the head."""
         yield from self.wait_for_data()
-        if self.tool.get("contact") != "1" or self.tool.get("aligned") != "1":
-            yield from self.engage()  # backs off, re-aligns on the axis and touches again
+        if self.tool.get("engaged") != "1":
+            yield from self.engage()  # backs off, re-aligns on the axis and fits the socket again
         s0 = float(self.tool["slide"])
         if (direction > 0 and s0 >= self.reach_in) or (direction < 0 and s0 <= self.reach_out):
             raise Abort(f"the screw is at {s0 * 1000:+.1f} mm, the limit of the arm's reach that way")
@@ -737,24 +776,24 @@ class PowerToolTask(Node):
         self.info = f"PHASE 5 OPERATION: screwing {'IN' if direction > 0 else 'OUT'} at {self.tool_speed:.2f} rev/s"
         lost = drift = 0
         while True:
-            yield from self._servo_once(-0.002)
+            yield from self._servo_once(DRIVE_STANDOFF)
             t = self.tool
             s = float(t["slide"])
             moved = (s - s0) * direction
             if t.get("engaged") != "1":
                 lost += 1
-                if lost > 1.0 * RATE:  # the plugin has already stopped the torque; give up after 1 s
+                if lost > 1.0 * RATE:  # the socket is off the head: give up after 1 s
                     self.set_motor(0.0)
-                    raise Abort(f"contact/alignment lost (contact={t.get('contact')}, aligned={t.get('aligned')}, "
+                    raise Abort(f"the socket came off the head (contact={t.get('contact')}, aligned={t.get('aligned')}, "
                                 f"lateral {float(t['lateral']) * 1000:.1f} mm, axial {float(t['axial']) * 1000:.1f} mm, angle {float(t['angle_deg']):.1f} deg)")
             else:
                 lost = 0
             if t.get("blocked") == "1":
                 self.info = "PHASE 5 OPERATION: end of the screw's travel"
                 break
-            # stop cleanly before the plugin's safety cuts the drive: alignment degrading (75 % of the plugin's
-            # tolerances) or the arm out of reach of the moving head
-            if t.get("engaged") == "1" and (float(t["lateral"]) > 0.0045 or float(t["angle_deg"]) > 4.5
+            # stop cleanly before the socket comes off: seating degrading (75 % of the plugin's tolerances) or the
+            # arm out of reach of the moving head
+            if t.get("engaged") == "1" and (float(t["lateral"]) > 0.003 or float(t["angle_deg"]) > 4.5
                                             or abs(float(t["axial"])) > 0.0045 or self.last_ik[0] > 0.005):
                 drift += 1
             else:
@@ -762,7 +801,7 @@ class PowerToolTask(Node):
             if drift > 0.2 * RATE:
                 self.set_motor(0.0)
                 self.get_logger().warn(
-                    f"stopping at {s * 1000:+.1f} mm: the arm cannot keep the bit aligned any further (lateral "
+                    f"stopping at {s * 1000:+.1f} mm: the arm cannot keep the socket on the head any further (lateral "
                     f"{float(t['lateral']) * 1000:.1f} mm, axial {float(t['axial']) * 1000:.1f} mm, "
                     f"angle {float(t['angle_deg']):.1f} deg, IK residual "
                     f"{self.last_ik[0] * 1000:.0f} mm)")

@@ -38,6 +38,7 @@ The power-tool task. It is a ROS 2 node running at `RATE = 20` Hz, and each comm
   - `ROBOT_RADIUS` and `GRID`: for the planner.
 - **Hand:** `FINGERS_OPEN` and `FINGERS_CLOSED`.
 - **Grasp offset:** `PALM_TO_GRASP`, the handle centre in the palm frame (the same as the plugin's).
+- **Socket depth:** `SOCKET_DEPTH` = 0.012 m, how far the hex head goes into the socket past its bottom (the tool tip).
 - **Arm postures:**
   - `ARM_REST`: the IK seed and null-space posture.
   - `ARM_TUCK`: hand low at the side, used for approaching the table.
@@ -101,8 +102,8 @@ The power-tool task. It is a ROS 2 node running at `RATE = 20` Hz, and each comm
 | `move_palm(p, R, speed, tol, rot_tol, timeout, settle)` | Moves the palm along a straight line in the world, then waits until the measured palm is within tolerance. On failure it reports the position and rotation error, IK residual, worst joint lag and the model offset. |
 | `palm_for_tip(p_tip, R_tip)` | Palm pose that puts the tool tip at the given pose, using the measured palm→tip transform of the held tool. |
 | `screw_frame()` | Screw head face centre, orientation and axis. |
-| `tip_target(standoff)` | Tip target on the screw axis, `standoff` before the head face (negative presses in). The bit is coaxial and the tool upright, handle down. |
-| `servo_step(standoff)` | One tick of closed-loop control on the measured tool tip. P control on the tip error, with integrators: lateral, rotation, and axial only before contact. |
+| `tip_target(standoff)` | Tip target on the screw axis, `standoff` before the head face (negative presses in). The socket is coaxial and the tool upright, handle down. |
+| `servo_step(standoff)` | One tick of closed-loop control on the measured tool tip. P control on the tip error, with integrators (0.02 per tick): lateral, rotation, and axial only before contact. While the socket is more than 4 mm off the axis, the standoff is raised smoothly (up to 45 mm) so the wide socket cannot catch on the side of the head. |
 | `servo_tip(standoff, tip_tol, rot_tol, axial_tol, timeout, settle)` | Servoes the tip until it is on the axis at the standoff, within tolerances. |
 | `_servo_once(standoff)` | One servo tick with no completion check; used while screwing. |
 
@@ -112,8 +113,9 @@ The power-tool task. It is a ROS 2 node running at `RATE = 20` Hz, and each comm
 |---|---|
 | `walk_to_table()` | **Phase 1, approach.** Already at `STAND`: hold here. Within 0.6 m: final approach only. Otherwise: plan to `PRE_STAGING`/`STAGING` and follow the path with pure pursuit (rate-limited commands). Final approach: slow down, tuck the arm, turn to face the table, then step up unless already close (steps next to the table are where the policy falls). Ends by holding the spot. |
 | `pick_up()` | **Phase 2, pickup.** Checks the tool is within reach and holds the spot. Opens the hand. If the hand is tucked below the tabletop, lifts it straight up first, then pulls it back if it starts level with the tool. Then pre-grasp, around the handle, close the fingers, grasp (sent every tick until the plugin attaches), lift. |
-| `align()` | **Phase 3, positioning.** Moves the tool 10 cm short of the head, then servoes the bit onto the screw axis at a 3 cm standoff. Reports the lateral, angular and axial error. |
-| `engage()` | **Phase 4, contact.** Approaches along the axis at 5 mm/s until the bit touches the head, then waits for contact and alignment. Retries up to 3 times. |
-| `screw(direction, travel)` | **Phase 5, operation.** Realigns and engages if needed, then runs the motor (+1 = in, −1 = out). The hand follows the head, pressing 2 mm. It stops at the travel distance, the arm's reach limits (`reach_in`/`reach_out`), the end of the screw's travel, or STOP TOOL. It stops cleanly if alignment degrades and aborts if engagement is lost for 1 s. |
-| `release()` | **Phase 6, completion.** Withdraws the bit 8 cm and puts the tool back where it was picked up. Releasing the arm 15 mm short of the exact spot is fine if the tool already rests on the table. Then releases the grasp, opens the hand, withdraws and tucks the arm. |
+| `align()` | **Phase 3, positioning.** Moves the tool 10 cm short of the head, then servoes the socket onto the screw axis at a 3 cm standoff (one retry with fresh integrators if it times out). Reports the lateral, angular and axial error. |
+| `index_socket(standoff, tol_deg, timeout)` | Turns the chuck slowly (motor = −4·phase, at most 1.5 rad/s) until the socket's hexagon lines up with the head's (`phase_deg` within 3°), holding the tool on the axis. |
+| `engage()` | **Phase 4, contact.** Lines the hexagons up (`index_socket`), pushes the socket along the axis at 5 mm/s until seated (`engaged`), jogs the motor ±0.8 rad/s if the rim lands on the head face, then presses lightly and checks it stays seated. Retries up to 3 times. |
+| `screw(direction, travel)` | **Phase 5, operation.** Realigns and engages if needed, then runs the motor (+1 = in, −1 = out). The hand follows the head, pressing 2 mm. It stops at the travel distance, the arm's reach limits (`reach_in`/`reach_out`), the end of the screw's travel, or STOP TOOL. The socket turns the head through contacts only. It stops cleanly if the seating degrades and aborts if the socket is off the head for 1 s. |
+| `release()` | **Phase 6, completion.** Pulls the socket off the head, 8 cm back along the axis, and puts the tool back where it was picked up. Releasing the arm 15 mm short of the exact spot is fine if the tool already rests on the table. Then releases the grasp, opens the hand, withdraws and tucks the arm. |
 | `full_sequence()` | START TASK: walk → pick up → align → engage → screw in `screw_travel` → screw out → release. |

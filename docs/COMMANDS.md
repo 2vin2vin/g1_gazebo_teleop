@@ -131,12 +131,12 @@ python3 scripts/task_cmd.py STATUS
   ```
 - **What the fields mean:**
   - `attached`: the tool is held (grasp joint).
-  - `contact`: the bit touches the screw head.
-  - `aligned`: the bit is on the screw axis within tolerance.
-  - `engaged`: the motor is turning the screw.
+  - `contact`: the socket touches the screw head (physics contacts).
+  - `aligned`: the socket is on the screw axis with the head inside it.
+  - `engaged`: the socket has stayed seated on the head (the hexagons are locked together).
   - `screw_pos`: slide position in metres (0 = half in, + = further in).
-  - `lateral_mm`: bit distance from the screw axis.
-  - `angle_deg`: bit angle to the screw axis.
+  - `lateral_mm`: socket distance from the screw axis.
+  - `angle_deg`: tool angle to the screw axis.
 
 ### `WALK TO TABLE`
 
@@ -178,11 +178,13 @@ python3 scripts/task_cmd.py PICK UP POWER TOOL
 python3 scripts/task_cmd.py ALIGN WITH SCREW
 ```
 
-- **What it does (phase 3, POSITIONING):** brings the tool 10 cm short of the screw head, then servoes the bit onto
-  the screw axis 3 cm before the head, with the tool upright and coaxial.
+- **What it does (phase 3, POSITIONING):** brings the tool 10 cm short of the screw head, then servoes the socket
+  onto the screw axis (its bottom 3 cm, its rim 18 mm before the head), with the tool upright and coaxial. While the
+  socket is off the axis it is held further back, so it cannot catch on the side of the head. If it is still
+  swinging after 15 s, it starts the servo afresh once.
 - **When:** holding the tool (`attached=1`).
-- **You see:** `towards the screw` → `aligning the bit with the screw axis` →
-  `aligned, bit 29 mm from the head, lateral 2.0 mm, angle 0.2 deg`.
+- **You see:** `towards the screw` → `aligning the socket with the screw axis` →
+  `aligned, socket 18 mm from the head, lateral 0.9 mm, angle 0.1 deg`.
 
 ### `ENGAGE TOOL`
 
@@ -190,10 +192,15 @@ python3 scripts/task_cmd.py ALIGN WITH SCREW
 python3 scripts/task_cmd.py ENGAGE TOOL
 ```
 
-- **What it does (phase 4, CONTACT):** moves the bit along the axis at 5 mm/s until it touches the head, then
-  presses lightly until contact and alignment hold. It retries up to 3 times. The motor stays off.
+- **What it does (phase 4, CONTACT):** fits the hex socket onto the hex head.
+  1. Lines the hexagons up: turns the chuck slowly until the plugin's `phase_deg` is within 3°.
+  2. Pushes the socket along the axis at 5 mm/s until the head is seated in it (`engaged=1`).
+  3. If the rim lands on the head face instead, jogs the motor back and forth while pressing lightly, so the socket
+     drops on.
+  4. Presses lightly for 1.5 s and checks it stays seated. Retries up to 3 times.
 - **When:** after ALIGN WITH SCREW (it realigns by itself if needed).
-- **You see:** `approaching the head slowly`, then `contact=1 aligned=1`.
+- **You see:** `lining the socket up with the hex head` → `pushing the socket onto the head` →
+  `socket on the head, 12.0 mm deep, lateral 1.7 mm, angle 0.3 deg: ready to drive`, with `engaged=1`.
 
 ### `SCREW IN [rev/s]`
 
@@ -203,12 +210,15 @@ python3 scripts/task_cmd.py SCREW IN 0.5      # at 0.5 rev/s (also becomes the t
 ```
 
 - **What it does (phase 5, OPERATION):** runs the tool **clockwise**, which drives the screw **in** (10 mm per
-  turn). It engages first if needed. The hand follows the screw head as it moves, keeping the bit pressed on and
-  aligned.
-- **Torque:** the plugin passes torque to the screw only while the tool is held, touching and aligned (`engaged=1`).
+  turn). It fits the socket first if needed. The hand follows the screw head as it moves, keeping the socket
+  pressed on.
+- **Torque:** physics only. The motor turns the socket (a DC motor's torque-speed line: 0.25 N m per rad/s short of the commanded
+  speed, 1.6 N m stall at 1 rev/s; the screw needs about 0.12 N m, so it runs at about 0.93 rev/s) and the socket's walls turn
+  the head; the plugin adds nothing. While driving, `phase_deg` sits at about ±17° (the socket's play taken up)
+  and `screw_w` matches `chuck_w`.
 - **Stops by itself** when:
   - the screw reaches +50 mm (the arm's reach), or the end of the screw's travel;
-  - alignment starts to degrade;
+  - the socket starts to come off the head;
   - you send STOP TOOL.
 - **You see:** `screwing IN, moved 10.9 mm, screw at +10.9 mm`, with `engaged=1` and `screw_pos` rising.
 
@@ -249,7 +259,7 @@ python3 scripts/task_cmd.py RELEASE TOOL
 ```
 
 - **What it does (phase 6, COMPLETION):**
-  1. Motor off; withdraws the bit 8 cm from the screw.
+  1. Motor off; pulls the socket off the head, 8 cm back along the axis.
   2. Carries the tool back to where it was picked up and lowers it onto the table.
   3. Releases the grasp and opens the hand.
   4. Withdraws and tucks the arm.
@@ -385,7 +395,7 @@ python3 scripts/power_tool_task.py --ros-args -p use_sim_time:=true -p tool_spee
 | Command | Shows |
 |---|---|
 | `ros2 topic echo /task/state` | Task state, continuously (what `task_cmd.py STATUS` prints once) |
-| `ros2 topic echo /power_tool/status` | Plugin status: attached, contact, aligned, engaged, torque, lateral/angle/axial error, screw slide and spin, blocked |
+| `ros2 topic echo /power_tool/status` | Plugin status: attached, contact, aligned, engaged, motor command, chuck speed and motor torque, screw speed, lateral/angle/axial error, hex phase, screw slide and spin, blocked |
 | `ros2 topic echo /power_tool/poses` | Palm, tool grasp, tool tip and screw head poses in the world |
 | `ros2 topic echo /screw/state` | Screw controller status |
 | `ros2 topic echo /g1/odom --field pose.pose.position` | Robot position |
