@@ -6,7 +6,7 @@
   python3 task_cmd.py TIGHTEN ALL           # every bolt whose marker is found
   python3 task_cmd.py LOOSEN 3              # loosen bolt 3 by loosen_turns (default 3 turns)
   python3 task_cmd.py START TASK            # find the bolts, tighten every loose one
-  python3 task_cmd.py LOCATE BOLTS          # lean back, find the markers, report the bolts
+  python3 task_cmd.py LOCATE BOLTS          # turn / lean the torso, find the markers, report the bolts
   python3 task_cmd.py WALK TO TABLE
   python3 task_cmd.py PICK UP POWER TOOL
   python3 task_cmd.py SELECT BOLT 2         # the bolt ALIGN / ENGAGE / SCREW work on

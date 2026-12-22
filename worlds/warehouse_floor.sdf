@@ -73,11 +73,17 @@
       </link>
     </model>
 
-    <!-- Bolted flange joint on table c1 (top at z = 0.80): a blind flange (front, facing the robot) bolted to a pipe's
-         flange by six M20-size hex-head bolts, nuts behind. Model frame = centre of the blind flange's front face,
-         world (2.86, 2.00, 1.07); +x = into the flange = every bolt's axis.
-         Bolts on a 60 mm radius circle, bolt k at clock angle 30 + 60 k deg seen from the robot (clockwise from 12
-         o'clock): bolt 0 at 1 o'clock, 1 at 3, 2 at 5, 3 at 7, 4 at 9, 5 at 11.
+    <!-- Bolted flange joint at the front edge of table c1, turned SIDEWAYS: a blind flange bolted to a pipe's flange by
+         six M20-size hex-head bolts, nuts behind; the pipe runs along +y (away from the robot's working spot), on a
+         floor stand just in front of the table (the flange overhangs the table edge, x 2.60, top z 0.80). The face
+         looks at -y, i.e. to the right of the robot standing at (2.30, 2.00) facing +x: the bolts are horizontal and
+         perpendicular to the robot's facing; it works them with the tool pointing left (+y), torso turned a little left.
+         Model frame = centre of the blind flange's front face, world (2.50, 2.25, 1.07), yaw 90 deg; model +x =
+         world +y = into the flange = every bolt's axis.
+         Bolts on a 60 mm radius circle, bolt k at clock angle 30 + 60 k deg seen facing the flange face
+         (clockwise from 12 o'clock): bolt 0 at 1 o'clock, 1 at 3, 2 at 5, 3 at 7, 4 at 9, 5 at 11. Facing the face you
+         look along +y, so "right" is world +x (towards the table): bolt 1 is the one nearest the table, bolt 4 the one
+         nearest the robot.
          Each bolt k has its own ArUco marker, DICT_4X4_50 id k, 30 mm square on a 42 mm white backing, on the flange
          face 45 mm radially OUT from the bolt's centre, turned so that its top edge points away from the flange
          centre. So for every marker the same rule finds its bolt: bolt axis = marker centre - 0.045 m along the
@@ -90,7 +96,7 @@
          enforces each thread (slide = pitch * spin / 2 pi, pitch 2.5 mm) and sets the starting positions:
          even bolts start 8 mm loose, odd bolts tight. Links of one model do not collide with each other. -->
     <model name="bolted_flange">
-      <pose>2.86 2.0 1.07 0 0 0</pose>
+      <pose>2.50 2.25 1.07 0 0 1.5707963</pose>
       <self_collide>false</self_collide>
       <joint name="flange_base_fixed" type="fixed">
         <parent>world</parent>
@@ -118,9 +124,16 @@
         <collision name="pipe_collision"><pose>0.185 0 0 0 1.5707963 0</pose><geometry><cylinder><radius>0.07</radius><length>0.23</length></cylinder></geometry></collision>
         <visual name="pipe_visual"><pose>0.185 0 0 0 1.5707963 0</pose><geometry><cylinder><radius>0.07</radius><length>0.23</length></cylinder></geometry>
           <material><ambient>0.12 0.3 0.55 1</ambient><diffuse>0.12 0.3 0.55 1</diffuse><specular>0.3 0.3 0.3 1</specular></material></visual>
-        <!-- saddle support from the table top (z = -0.27 in this frame) up to the pipe -->
-        <collision name="support_collision"><pose>0.18 0 -0.165 0 0 0</pose><geometry><box><size>0.10 0.12 0.21</size></box></geometry></collision>
-        <visual name="support_visual"><pose>0.18 0 -0.165 0 0 0</pose><geometry><box><size>0.10 0.12 0.21</size></box></geometry>
+        <!-- floor stand under the pipe (the floor is z = -1.07 in this frame): saddle, column, foot plate. Model +y =
+             world -x: the foot is set back from the table (x 2.60) -->
+        <collision name="saddle_collision"><pose>0.18 0 -0.085 0 0 0</pose><geometry><box><size>0.10 0.12 0.05</size></box></geometry></collision>
+        <visual name="saddle_visual"><pose>0.18 0 -0.085 0 0 0</pose><geometry><box><size>0.10 0.12 0.05</size></box></geometry>
+          <material><ambient>0.3 0.3 0.33 1</ambient><diffuse>0.3 0.3 0.33 1</diffuse></material></visual>
+        <collision name="column_collision"><pose>0.18 0.02 -0.59 0 0 0</pose><geometry><box><size>0.06 0.06 0.96</size></box></geometry></collision>
+        <visual name="column_visual"><pose>0.18 0.02 -0.59 0 0 0</pose><geometry><box><size>0.06 0.06 0.96</size></box></geometry>
+          <material><ambient>0.3 0.3 0.33 1</ambient><diffuse>0.3 0.3 0.33 1</diffuse></material></visual>
+        <collision name="foot_collision"><pose>0.18 0.04 -1.06 0 0 0</pose><geometry><box><size>0.30 0.16 0.02</size></box></geometry></collision>
+        <visual name="foot_visual"><pose>0.18 0.04 -1.06 0 0 0</pose><geometry><box><size>0.30 0.16 0.02</size></box></geometry>
           <material><ambient>0.3 0.3 0.33 1</ambient><diffuse>0.3 0.3 0.33 1</diffuse></material></visual>
         <!-- bolt 0: nut behind the pipe flange; marker id 0, 45 mm radially out from bolt 0, top edge outward -->
         <visual name="nut_0_visual"><pose>0.041 -0.03 0.05196 0 1.5707963 0</pose>

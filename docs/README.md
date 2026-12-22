@@ -71,8 +71,8 @@ task_cmd.py ──/task/command──► power_tool_task.py ──/g1/arm_target
 2. `g1_walker.py` sends a position target to every body joint (50 Hz). With a fixed base it holds the stance; when
    walking it runs the learned policy. In both modes it takes the right arm's targets from `/g1/arm_targets` (with a
    fixed base, the waist's too).
-3. `power_tool_task.py` (20 Hz) runs the commands from `task_cmd.py`. To find the bolts it leans back and reads
-   the D435: every bolt has an ArUco marker beside it, at a fixed offset, whose number is the bolt's number
+3. `power_tool_task.py` (20 Hz) runs the commands from `task_cmd.py`. To find the bolts it turns its torso left and leans it
+   (the flange stands sideways, to its front left) and reads the D435: every bolt has an ArUco marker beside it, at a fixed offset, whose number is the bolt's number
    (`flange_vision.py`). It moves the arm with inverse kinematics, working in closed loop on the palm and tool-tip
    poses that the plugin publishes. It opens and closes the fingers, and switches the grasp and the tool motor
    through the plugin.

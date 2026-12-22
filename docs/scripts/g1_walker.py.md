@@ -33,7 +33,7 @@ that, OpenBLAS runs every small matrix product of the policy on all cores (about
 | `rotate_inverse(q, v)` | Rotates vector `v` by the inverse of quaternion `q` (x, y, z, w): gravity in the pelvis frame. |
 | `G1Walker.__init__()` | Loads the policy weights and creates the 29 command publishers and the subscriptions. Initial state: holds the arms at 0 and the legs at stance. Starts the 50 Hz timer. |
 | `on_joints(m)` | Stores the body joints' positions and velocities in `BODY_JOINTS` order. |
-| `on_arm_targets(m)` | Stores arm joint overrides from the task; with `fixed_base` also waist overrides (the task leans the torso back to look at the flange with the D435). Walking, the policy owns the waist and waist targets are ignored. An empty message hands the joints back. |
+| `on_arm_targets(m)` | Stores arm joint overrides (both arms) from the task; with `fixed_base` also waist overrides (the task turns and leans the torso to look at the flange with the D435, and turns it to work on the bolts). Walking, the policy owns the waist and waist targets are ignored. An empty message hands the joints back. |
 | `on_imu(m)` | Stores the orientation and gyro, but only from the current robot's IMU (`frame_id` starts with the model name). Gazebo keeps publishing a removed robot's IMU, frozen. |
 | `on_odom(m)` | Stores the 2-D pose (x, y, yaw), used for respawning. |
 | `model_exists(name)` | Checks `gz model --list` for the model. |

@@ -72,7 +72,7 @@ Add any of these to the launch command, e.g. `... g1_gazebo.launch.py gui:=false
 
 | Argument | Default | Details |
 |---|---|---|
-| `fixed_base:=true\|false` | `true` | `true`: the pelvis is fixed to the world; the robot can't walk or fall and only uses its arm (and leans back at the waist to look at the flange). `false`: free-standing robot balanced by the walking policy; it can walk, and the bolt commands walk or step up to the table first. Less reliable: the policy can fall near the table, and it cannot lean back, so the camera sees only the lower markers (bolts 2 and 3). |
+| `fixed_base:=true\|false` | `true` | `true`: the pelvis is fixed to the world; the robot can't walk or fall and only uses its arm (and turns and leans at the waist to look at and work on the flange). `false`: free-standing robot balanced by the walking policy; it can walk, and the bolt commands walk or step up to the table first. Less reliable: the policy can fall near the table, and the policy owns the waist, so the torso cannot turn: the sideways flange is out of the camera's view and the bolts out of the arm's reach (the bolt commands then fail). |
 | `spawn_x:=<m> spawn_y:=<m>` | `2.05`, `2.00` | Where the robot appears, facing +x. With `fixed_base:=true` and the defaults, the robot is placed at the working spot (2.30, 2.00). |
 | `gui:=true\|false` | `true` | `false` runs Gazebo without its window (headless). |
 | `walker:=true\|false` | `true` | Start `g1_walker.py`. Without it nothing holds the joints. |
@@ -113,9 +113,10 @@ ros2 topic pub --once /task/command std_msgs/msg/String "data: 'TIGHTEN 2'"
 
 **How the robot knows which bolt is which:** only from the camera. Each of the six bolts has an ArUco marker
 (`DICT_4X4_50`) beside it whose number is the bolt's number, 45 mm radially out from the bolt's centre, its top edge
-pointing away from the flange centre. The robot leans back, finds the markers in the D435 image (`/d435/image`), gets
+pointing away from the flange centre. The flange stands sideways at the front left of the robot, its face looking to
+the robot's right. The robot turns its torso left and leans it, finds the markers in the D435 image (`/d435/image`), gets
 each marker's pose from the depth image, goes from the marker to its bolt by that fixed 45 mm, and refines the centre
-on the bolt's hex head. Bolt 0 is at 1 o'clock (seen from the robot), then clockwise: 1 at 3, 2 at 5, 3 at 7, 4 at
+on the bolt's hex head. Bolt 0 is at 1 o'clock (seen facing the flange face), then clockwise: 1 at 3 (nearest the table), 2 at 5, 3 at 7, 4 at
 9, 5 at 11. At start, bolts 0, 2 and 4 are 8 mm loose and 1, 3 and 5 are tight.
 
 ### `TIGHTEN <id> [<id> ...]`
@@ -168,15 +169,16 @@ python3 scripts/task_cmd.py START TASK
 python3 scripts/task_cmd.py LOCATE BOLTS
 ```
 
-- **What it does (phase 0, LOOKING):** leans the torso back 0.35 rad at the waist (the D435 is tilted down on the
-  torso; upright it sees only the lower part of the flange), takes 8 frames, finds the markers, and straightens
+- **What it does (phase 0, LOOKING):** turns the torso 1.0 rad left, leans it 0.45 rad right and 0.4 rad back, and
+  tucks the left arm down (straight ahead the flange is out of the D435's view; leaning right puts the camera more
+  in front of the flange face, so every marker is seen well), takes 8 frames, finds the markers, and straightens
   up. For every marker: its centre, the bolt by the 45 mm rule, the bolt refined on its head, and whether the head
   is seated (tight) or how far it stands out.
-- **You see:** `PHASE 0 LOOKING: bolt 0 at (2.844, 1.970, 1.122) loose, head 8.0 mm out; bolt 1 at ... tight; ...`.
+- **You see:** `PHASE 0 LOOKING: bolt 0 at (2.579, 2.247, 1.122) loose, head 8.0 mm out; bolt 1 at ... tight; ...`.
   The node's log has the details per marker.
 - **Same as:** `FIND MARKERS`.
-- **Needs** the mounted robot (`fixed_base:=true`) to lean back; otherwise it looks from upright and finds only the
-  lower markers.
+- **Needs** the mounted robot (`fixed_base:=true`) to turn and lean the torso; walking, the policy owns the waist
+  and the flange is out of the camera's view (and the bolts out of the arm's reach).
 
 ### `STATUS`
 
@@ -250,11 +252,12 @@ python3 scripts/task_cmd.py SELECT BOLT 2
 python3 scripts/task_cmd.py ALIGN WITH BOLT
 ```
 
-- **What it does (phase 3, POSITIONING):** brings the tool 7 cm short of the selected bolt's head (where the camera
+- **What it does (phase 3, POSITIONING):** turns the torso 0.6 rad left (`work_yaw`; the tool points left at the
+  sideways flange, and turned the right arm reaches every bolt with room to spare), brings the tool 7 cm short of the selected bolt's head (where the camera
   saw it), then servoes the socket onto the bolt's axis, first 45 mm back, then 30 mm (its rim 18 mm before the
   head), with the tool upright and coaxial. If it is still swinging after 15 s, it starts the servo afresh once.
 - **When:** holding the tool (`attached=1`) and a bolt selected.
-- **You see:** `towards bolt 2` → `aligning the socket with bolt 2's axis` →
+- **You see:** `turning the torso to +0.60 rad` → `towards bolt 2` → `aligning the socket with bolt 2's axis` →
   `aligned, socket 18 mm from the head, lateral 0.3 mm, angle 0.1 deg`.
 - **Same as:** `ALIGN WITH SCREW`.
 
@@ -330,7 +333,7 @@ python3 scripts/task_cmd.py RELEASE TOOL
 ```
 
 - **What it does (phase 6, COMPLETION):**
-  1. Motor off; pulls the socket off the head, 8 cm back along the bolt's axis.
+  1. Motor off; pulls the socket off the head, 8 cm back along the bolt's axis; turns the torso straight again.
   2. Carries the tool back to where it was picked up and lowers it onto the table.
   3. Releases the grasp and opens the hand.
   4. Withdraws and tucks the arm.
@@ -353,6 +356,8 @@ Set when starting the node by hand. The launch uses the defaults.
 |---|---|---|
 | `tool_speed` | `1.0` | Motor speed in rev/s |
 | `loosen_turns` | `3.0` | Turns LOOSEN and SCREW OUT back a bolt out (2.5 mm each) |
+| `look_yaw`, `look_roll`, `look_pitch` | `1.0`, `0.45`, `-0.4` | Torso posture to look at the flange (rad; yaw + = left, roll + = leaning right, pitch − = back) |
+| `work_yaw` | `0.6` | Torso turned left this much (rad) while the tool is on the bolts |
 | `bolt_pitch` | `0.0025` | Thread pitch in m per turn (must match the plugin's `pitch` in the world file) |
 | `gazebo_camera` | `true` | Correct Gazebo's half-pixel principal point in `camera_info` (`false` for a real camera) |
 | `walk_speed` | `0.3` | Walking speed in m/s (`fixed_base:=false`) |

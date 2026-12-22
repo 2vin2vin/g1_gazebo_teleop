@@ -27,9 +27,10 @@ marker:
 6. The head face's position along the axis gives how far the head stands out of the flange: 0 = seated (tight),
    8 mm = loose by 8 mm.
 
-Measured in the simulation, from where the robot works, leaned back: all six markers in every frame; bolt centres
+Measured in the simulation, flange facing the robot, leaned back: all six markers in every frame; bolt centres
 within 0.25–0.6 mm of the truth (1–2.3 mm by the marker rule alone); axis direction within 0.01°; head protrusion
-exact to 0.1 mm.
+exact to 0.1 mm. Flange turned sideways (the current world), the torso turned and leaned (`look_yaw/roll/pitch`):
+all six found, bolt centres within ~1 mm. The module itself does not depend on how the flange is turned.
 
 **Constants:** `MARKER_SIZE` (0.030), `MARKER_TO_BOLT` (0.045), `HEAD_HEIGHT` (0.012), `MARKER_LIFT` (0.003, the
 marker surface in front of the flange face), `DICT`, `OPTICAL_FRAME` (`d435_color_optical_frame`) and

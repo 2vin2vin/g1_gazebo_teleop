@@ -117,8 +117,8 @@ class G1Walker(Node):
         self.dq = np.array([m.velocity[idx[n]] for n in BODY_JOINTS]) if m.velocity else np.zeros(len(BODY_JOINTS))
 
     def on_arm_targets(self, m):
-        # arm joints; with the pelvis mounted (fixed_base) also the waist (power_tool_task.py leans the torso back
-        # to look at the flange with the D435). Walking, the policy owns the waist: a waist target is ignored there.
+        # arm joints; with the pelvis mounted (fixed_base) also the waist (power_tool_task.py turns / leans the
+        # torso to look at the flange with the D435 and to work on it). Walking, the policy owns the waist: a waist target is ignored there.
         self.arm_override = {n: p for n, p in zip(m.name, m.position) if n in BODY_JOINTS
                              and (BODY_JOINTS.index(n) in ARM_IDS or (self.fixed_base and n.startswith("waist_")))}
 

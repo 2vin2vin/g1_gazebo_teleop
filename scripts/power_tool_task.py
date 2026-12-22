@@ -3,7 +3,8 @@
 power screwdriver, tighten / loosen the bolts asked for, put the tool back.
 
 Which bolt is which comes from the camera only: every bolt has an ArUco marker beside it (DICT_4X4_50, id = the bolt's
-number) at a fixed 45 mm radially out from the bolt's centre; the robot leans back, finds the markers in the D435
+number) at a fixed 45 mm radially out from the bolt's centre; the robot turns its torso left and leans it (the flange
+stands sideways, its face to the robot's right), finds the markers in the D435
 colour image, takes each marker's pose from the depth image and goes from the marker to its bolt by that fixed
 offset, then refines the bolt's centre on its hex head (scripts/flange_vision.py). Bolt k is the one beside marker k.
 
@@ -13,7 +14,7 @@ Commands on /task/command (std_msgs/String, case-insensitive):
                             bolt is tight (the motor stalls), back off; then put the tool back
   LOOSEN <id> [<id> ...]    the same, driving anticlockwise `loosen_turns` turns (default 3 = 7.5 mm)
   START TASK                locate, then tighten every bolt whose head the camera sees standing out (loose)
-  LOCATE BOLTS              lean back, find the markers, report each bolt (position, how far its head stands out)
+  LOCATE BOLTS              turn / lean the torso, find the markers, report each bolt (position, how far its head stands out)
   WALK TO TABLE             plan a collision-free path (A* around the known crates/tables and walls) and walk it
   PICK UP POWER TOOL        reach, open hand, move around the handle, close, attach (grasp joint), lift
   SELECT BOLT <id>          the bolt the commands below work on (TIGHTEN / LOOSEN set it too)
@@ -62,7 +63,8 @@ import flange_vision as fv  # noqa: E402
 from g1_arm_kinematics import ARM, WAIST, RightArm, axis_angle, pose_matrix, quat_to_matrix, rot_error  # noqa: E402
 
 # ---- the scene (worlds/warehouse_floor.sdf): static obstacles as (cx, cy, half x, half y, yaw)
-OBSTACLES = [(3.0, 2.0, 0.4, 0.4, 0.0),      # table c1 (bolted flange and power tool on it)
+OBSTACLES = [(3.0, 2.0, 0.4, 0.4, 0.0),      # table c1 (power tool on it)
+             (2.46, 2.43, 0.08, 0.12, 0.0),  # the bolted flange's floor stand, at the front edge of c1
              (-2.5, 3.0, 0.4, 0.4, 0.4),     # table c2
              (1.0, -3.5, 0.6, 0.4, 0.0)]     # table c3
 BAY = 7.9                                    # walls at +-8 m (0.2 m thick)
@@ -81,8 +83,17 @@ FINGERS_CLOSED = {"right_hand_index_0_joint": 0.5, "right_hand_index_1_joint": 0
                   "right_hand_thumb_1_joint": -0.5, "right_hand_thumb_2_joint": -0.5}
 PALM_TO_GRASP = np.array([0.11, 0.045, 0.0])  # handle centre in the palm frame (same as the plugin's palm_to_grasp)
 SOCKET_DEPTH = 0.012  # the hex socket's walls past its bottom (tool_tip_frame): the head goes this far in
-LOOK_LEAN = -0.35     # waist pitch (rad, - = back) to look at the flange: the D435 is tilted down 0.83 rad on the
-                      # torso, which upright shows the table only up to ~1.08 m at the flange; leaned back, to ~1.2 m
+# Torso postures (waist yaw, + = turned left; waist roll, + = leaning to the right; waist pitch, - = leaned back),
+# parameters look_yaw / look_roll / look_pitch / work_yaw. The flange (worlds/warehouse_floor.sdf) stands sideways at
+# the front left of the working spot, its face looking to the robot's right: straight ahead the D435 (tilted down
+# 0.83 rad on the torso) does not have it in view (it is ~60 deg to the left). Only turned left, the camera sees the
+# face 45-65 deg off its normal: the markers nearest the table were not detected, partly hidden behind the bolt heads.
+# Leaning to the right as well moves the camera ~20 cm towards the face's normal: every marker within 37 deg.
+# Holding the tool pointing left (+y) on the bolts, the right arm reaches all six with the torso turned left (the
+# right shoulder comes forward); straight, the bolts nearest the table are at the edge of its reach. 0.6 rad: at 0.3
+# the wrist yaw is within 10 deg of its limit on the bolts nearest the table, and the wrist (5 Nm) sagging under the
+# tool ran into it (16 mm off on bolt 2); at 0.6 every joint is 15 deg or more inside its range on every bolt.
+LOOK_YAW, LOOK_ROLL, LOOK_PITCH, WORK_YAW = 1.0, 0.45, -0.4, 0.6
 LOOSE_PROTRUSION = 0.002  # a head standing out of the flange more than this is loose (START TASK tightens it)
 FULLY_OUT_PROTRUSION = 0.0185  # a head out this far is at the end of its 20 mm thread (LOOSEN skips it)
 DRIVE_STANDOFF = 0.002  # socket bottom this far off the head face while driving (the head 10 mm in)
@@ -90,6 +101,10 @@ ARM_REST = np.array([0.0, -0.2, 0.0, 0.8, 0.0, 0.0, 0.0])   # comfortable postur
 # right arm tucked: hand low at the side (Unitree's default stance arm). The walker's own arm hold (all zero) points
 # the forearm forward at table height, which near the table puts the hand over the table top and next to the tool.
 ARM_TUCK = np.array([0.3, -0.25, 0.0, 0.97, -0.15, 0.0, 0.0])
+# the left arm the same way (mirrored), while the torso is turned / leaned: held forward (the walker's hold) the left
+# hand swings in front of the camera and hides the lower markers of the flange, which stands to the left
+LEFT_ARM = [n.replace("right_", "left_") for n in ARM]
+LEFT_TUCK = ARM_TUCK * np.array([1, -1, -1, 1, -1, 1, -1])
 RATE = 20.0
 
 
@@ -170,6 +185,10 @@ class PowerToolTask(Node):
         self.loosen_turns = p("loosen_turns", 3.0)     # turns LOOSEN backs a bolt out
         self.bolt_pitch = p("bolt_pitch", 0.0025)      # m per turn: the plugin's <pitch> in the world file
         self.gazebo_camera = p("gazebo_camera", True)  # half-pixel principal point of Gazebo's camera_info
+        self.look_yaw = p("look_yaw", LOOK_YAW)        # torso posture to look at the flange (rad)
+        self.look_roll = p("look_roll", LOOK_ROLL)
+        self.look_pitch = p("look_pitch", LOOK_PITCH)
+        self.work_yaw = p("work_yaw", WORK_YAW)        # torso turned this much while the tool is on the bolts (rad)
         self.walk_speed = p("walk_speed", 0.3)        # m/s
         self.arm = RightArm()
 
@@ -193,7 +212,7 @@ class PowerToolTask(Node):
         self.tip_ip, self.tip_ir, self.tip_ia = np.zeros(3), np.zeros(3), 0.0  # tip servo integrators
         self.motor = 0.0
         self.home_grasp = None  # where the tool was picked up (to put it back)
-        self.waist_cmd = None   # waist targets sent with the arm's (leaning back to look), None = the walker's
+        self.waist_cmd = None   # waist targets sent with the arm's (torso turned to look / work), None = the walker's
         self.img = self.depth = self.cam_k = None  # latest D435 frames
         self.cam = fv.CameraChain()
         self.detector = fv.MarkerDetector()
@@ -330,7 +349,8 @@ class PowerToolTask(Node):
         if not name.startswith("SCREW"):
             self.set_motor(0.0)
         if self.job is not None and self.waist_cmd is not None:
-            self.waist_cmd = None  # a job stopped while leaning back: the walker straightens the torso again
+            if self.tool.get("attached") != "1":  # a job stopped while looking: the walker straightens the torso
+                self.waist_cmd = None              # (holding the tool, the torso stays: RELEASE TOOL straightens it)
         self.job, self.job_name = gen, name
 
     # ---------------------------------------------------------------- outputs
@@ -358,7 +378,7 @@ class PowerToolTask(Node):
         if self.q_cmd is not None:
             names, pos = list(ARM), [float(v) for v in self.q_cmd]
             if self.waist_cmd is not None:
-                names, pos = names + WAIST, pos + [float(v) for v in self.waist_cmd]
+                names, pos = names + WAIST + LEFT_ARM, pos + [float(v) for v in self.waist_cmd] + list(LEFT_TUCK)
             self.pub_arm.publish(JointState(name=names, position=pos))
 
     def step_tuck(self, max_joint_speed=0.6):
@@ -392,7 +412,8 @@ class PowerToolTask(Node):
             except Abort as e:
                 self.set_motor(0.0)
                 self.stop_walking()
-                self.waist_cmd = None  # aborted while leaning back: the walker straightens the torso
+                if self.tool.get("attached") != "1":  # aborted while looking: the walker straightens the torso;
+                    self.waist_cmd = None              # holding the tool (maybe on a bolt) it stays until RELEASE TOOL
                 if isinstance(e, Fell):  # the walker respawns the robot: hand it back a free, empty arm
                     self.station = False
                     self.fingers(FINGERS_OPEN)
@@ -721,36 +742,58 @@ class PowerToolTask(Node):
         self.info = f"PHASE 1 APPROACH: at the table ({p[0]:.2f}, {p[1]:.2f}, yaw {math.degrees(yaw):.0f} deg)"
         yield from self.wait(2.0)
 
-    def lean(self, pitch, speed=0.3, timeout=10.0):
-        """move the waist pitch to `pitch` (rate limited), the arm held where it is; True once the torso is there"""
+    def lean(self, pitch, yaw=0.0, roll=0.0, speed=0.3, timeout=12.0):
+        """turn / lean the torso to waist yaw `yaw`, roll `roll`, pitch `pitch` (rate limited), the arm's joints held where they
+        are (a held tool moves with the torso); True once the torso is there. The waist stays commanded (sent with
+        the arm targets) until waist_cmd is set to None: then the walker straightens it."""
         if self.q_cmd is None:
             self.q_cmd = self.arm_q()
         self.arm_active = True
         w = self.waist_q()
         cur = np.array(self.waist_cmd if self.waist_cmd is not None else [w[0], w[1], w[2]], float)
-        goal = np.array([0.0, 0.0, pitch])
+        goal = np.array([yaw, roll, pitch])
+        ok = False
         for _ in range(int(timeout * RATE)):
             self.check_upright()
             cur = cur + np.clip(goal - cur, -speed / RATE, speed / RATE)
             self.waist_cmd = cur
-            if np.allclose(cur, goal) and abs(self.waist_q()[2] - pitch) < 0.03:
-                return True
+            wq = self.waist_q()
+            if np.allclose(cur, goal) and np.max(np.abs(np.array(wq) - goal)) < 0.05:
+                ok = True
+                break
             yield
-        return False
+        self.palm_goal = None  # the palm moved with the torso: the next straight-line move starts where it is now
+        return ok
+
+    def work_posture(self):
+        """the torso turned to work_yaw (upright) for the tool on the bolts, if it is not already"""
+        w = self.waist_q()
+        if abs(w[0] - self.work_yaw) > 0.03 or abs(w[1]) > 0.03 or abs(w[2]) > 0.03 or self.waist_cmd is None:
+            self.info = f"PHASE 3 POSITIONING: turning the torso to {self.work_yaw:+.2f} rad"
+            if not (yield from self.lean(0.0, self.work_yaw)):
+                self.get_logger().warn(f"the torso did not turn (waist yaw {self.waist_q()[0]:+.2f} rad: the walker takes "
+                                       f"waist targets only with fixed_base)")
+
+    def straighten(self):
+        """torso back to upright, facing ahead (then handed back to the walker)"""
+        if self.waist_cmd is not None:
+            yield from self.lean(0.0, 0.0)
+            self.waist_cmd = None
 
     def camera_pose(self):
         return self.pelvis() @ self.cam.pelvis_to_camera(self.q)
 
     def locate_bolts(self, frames=8, timeout=20.0):
-        """lean back, find the ArUco markers, and from each the bolt beside it (flange_vision); straighten up"""
+        """turn and lean the torso, find the ArUco markers, and from each the bolt beside it (flange_vision); straighten up"""
         yield from self.wait_for_data()
         if self.at_stand() and not self.station:
             self.hold_here()
-        self.info = "PHASE 0 LOOKING: leaning back to see the flange"
-        leaned = yield from self.lean(LOOK_LEAN)
+        self.info = "PHASE 0 LOOKING: turning / leaning back to see the flange"
+        leaned = yield from self.lean(self.look_pitch, self.look_yaw, self.look_roll)
         if not leaned:
-            self.get_logger().warn(f"the torso did not lean back (waist pitch {self.waist_q()[2]:+.2f} rad: the walker "
-                                   f"takes waist targets only with fixed_base); looking from here")
+            w = self.waist_q()
+            self.get_logger().warn(f"the torso did not turn / lean (waist yaw {w[0]:+.2f}, roll {w[1]:+.2f}, pitch {w[2]:+.2f} rad: the "
+                                   f"walker takes waist targets only with fixed_base); looking from here")
         yield from self.wait(1.0)  # settle
         self.info = "PHASE 0 LOOKING: finding the ArUco markers"
         samples, got, seen_frames = {}, 0, 0
@@ -772,8 +815,7 @@ class PowerToolTask(Node):
                 seen_frames += bool(m)
             yield
         self.info = "PHASE 0 LOOKING: straightening up"
-        yield from self.lean(0.0)
-        self.waist_cmd = None
+        yield from self.straighten()
         if got == 0:
             raise Abort("no images from the D435 (/d435/image, /d435/depth_image, /d435/camera_info)")
         found = {k: fv.fuse(v) for k, v in samples.items() if len(v) >= max(2, got // 2)}
@@ -856,6 +898,7 @@ class PowerToolTask(Node):
             raise Abort("not holding the tool: PICK UP POWER TOOL first")
         self.screw_frame()  # the target must be known
         self.set_motor(0.0)
+        yield from self.work_posture()
         self.info = f"PHASE 3 POSITIONING: towards bolt {self.target}"
         # well clear of the head first (the socket's rim 58 mm short of it). Not further back: the palm is 0.30 m
         # behind the tip, and from 100 mm the hand had to come within 15 cm of the chest, where the arm cannot hold
@@ -1087,6 +1130,9 @@ class PowerToolTask(Node):
         self.info = "PHASE 6 COMPLETION: withdrawing the tool"
         if float(self.tool.get("axial", 1)) < 0.08 and float(self.tool.get("lateral", 1)) < 0.03:
             yield from self.servo_tip(0.08, tip_tol=0.01, rot_tol=0.1, settle=0.0)
+        if self.waist_cmd is not None:
+            self.info = "PHASE 6 COMPLETION: straightening the torso"
+            yield from self.straighten()
         if self.home_grasp is not None:
             g, Rg = self.home_grasp
             p_grasp = g - Rg @ PALM_TO_GRASP + np.array([0, 0, 0.008])
