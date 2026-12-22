@@ -481,6 +481,7 @@ python3 scripts/power_tool_task.py --ros-args -p use_sim_time:=true -p tool_spee
 | `ros2 topic echo /power_tool/poses` | Palm, tool grasp and tool tip poses in the world, and the true bolt head poses (`truth_bolt_<id>`, for checking; the task doesn't use them) |
 | `ros2 topic echo /screw/state` | Manual bolt drive status |
 | `ros2 run rqt_image_view rqt_image_view /d435/image` | What the robot's camera sees (the markers, during LOCATE BOLTS) |
+| `ros2 run rqt_image_view rqt_image_view /wrist_cam/image` | What the right-wrist camera sees (the flange from the hand, while aligning and driving) |
 | `ros2 topic echo /g1/odom --field pose.pose.position` | Robot position |
 | `ros2 topic hz /g1/joint_states` | Joint-state rate: about 200 Hz with the setup line, about 870 Hz without |
 | `gz model -m g1 -p` | True pose of the robot in Gazebo (`power_tool` for the tool) |

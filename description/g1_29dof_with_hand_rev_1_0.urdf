@@ -599,6 +599,35 @@
       <child link="d435_depth_optical_frame"/>
   </joint>
 
+  <!-- wrist camera: a small RGB-D camera right on top of the right wrist (its underside on the wrist's top face,
+       z = 0.03), looking along the hand (x of right_wrist_yaw_link), tilted 0.15 rad up. Holding the power tool,
+       the tool's barrel hides the socket from here; the flange and its markers around it are in view -->
+  <link name="wrist_cam_link">
+      <visual>
+          <origin xyz="0 0 0" rpy="0 0 0"/>
+          <geometry>
+              <box size="0.025 0.06 0.02"/>
+          </geometry>
+          <material name="camera_black">
+              <color rgba="0.1 0.1 0.1 1.0"/>
+          </material>
+      </visual>
+  </link>
+
+  <joint name="wrist_cam_joint" type="fixed">
+      <origin xyz="0.01 0 0.04" rpy="0 -0.15 0"/>
+      <parent link="right_wrist_yaw_link"/>
+      <child link="wrist_cam_link"/>
+  </joint>
+
+  <link name="wrist_cam_optical_frame"/>
+
+  <joint name="wrist_cam_optical_joint" type="fixed">
+      <origin xyz="0 0 0" rpy="-1.57079632679 0 -1.57079632679"/>
+      <parent link="wrist_cam_link"/>
+      <child link="wrist_cam_optical_frame"/>
+  </joint>
+
   <!-- mid360 -->
   <link name="mid360_link"></link>
   <joint name="mid360_joint" type="fixed">
@@ -1447,5 +1476,30 @@
 
     </sensor>
 
+</gazebo>
+
+<!-- Wrist camera (RGB-D), on the right wrist: /wrist_cam/image, /wrist_cam/depth_image, /wrist_cam/camera_info.
+     Small and 15 Hz to keep the extra rendering cheap; near clip 3 cm, the socket is ~0.3 m in front of it. -->
+<gazebo reference="wrist_cam_link">
+    <sensor name="wrist_cam_rgbd" type="rgbd_camera">
+        <pose>0 0 0 0 0 0</pose>
+        <always_on>true</always_on>
+        <update_rate>15</update_rate>
+        <visualize>true</visualize>
+        <topic>/wrist_cam</topic>
+        <camera>
+            <horizontal_fov>1.2</horizontal_fov>
+            <image>
+                <width>424</width>
+                <height>240</height>
+            </image>
+            <clip>
+                <near>0.03</near>
+                <far>3.0</far>
+            </clip>
+            <optical_frame_id>wrist_cam_optical_frame</optical_frame_id>
+        </camera>
+        <gz_frame_id>wrist_cam_link</gz_frame_id>
+    </sensor>
 </gazebo>
 </robot>

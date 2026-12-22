@@ -61,7 +61,10 @@ def launch_setup(context):
               "/d435/image@sensor_msgs/msg/Image[gz.msgs.Image",
               "/d435/depth_image@sensor_msgs/msg/Image[gz.msgs.Image",
               "/d435/camera_info@sensor_msgs/msg/CameraInfo[gz.msgs.CameraInfo",
-              "/d435/points@sensor_msgs/msg/PointCloud2[gz.msgs.PointCloudPacked"]
+              "/d435/points@sensor_msgs/msg/PointCloud2[gz.msgs.PointCloudPacked",
+              "/wrist_cam/image@sensor_msgs/msg/Image[gz.msgs.Image",
+              "/wrist_cam/depth_image@sensor_msgs/msg/Image[gz.msgs.Image",
+              "/wrist_cam/camera_info@sensor_msgs/msg/CameraInfo[gz.msgs.CameraInfo"]
     bridge += [f"/g1/{j}/cmd@std_msgs/msg/Float64]gz.msgs.Double" for j in joints]
     # the bolted flange and the power tool on table c1 (ScrewToolSystem world plugin, plugins/screw_tool): in a
     # bridge of their own, started once the world is loaded. Bridged from launch start (before the world plugin
