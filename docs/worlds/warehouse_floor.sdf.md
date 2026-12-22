@@ -10,29 +10,35 @@ Source: [worlds/warehouse_floor.sdf](../../worlds/warehouse_floor.sdf) · Folder
   - `c1` at (3, 2), 0.8 m cube. This is the work table.
   - `c2` at (−2.5, 3), rotated 0.4 rad.
   - `c3` at (1, −3.5), 1.2 × 0.8 × 0.8 m.
-- **`screw_nut_mechanism`:** sits on c1, model frame at (3, 2, 1.05), which is the nut centre. The screw axis is +x.
-  - `screw_base`: plate, pillar and nut, fixed to the world.
-  - `screw_slide_joint`: prismatic, −0.10 to +0.12 m; `screw_carriage` rides on it.
-  - `screw_spin_joint`: revolute; `screw_link` (rod and hex head) spins on it.
-  - **Hex head:** 32 mm across flats, 12 mm thick, face at x = −0.162 in the screw link. Its collision is three
+- **`bolted_flange`:** a blind flange bolted to a pipe's flange by six hex-head bolts, on c1. Model frame at
+  (2.86, 2.00, 1.07): the centre of the blind flange's front face, which faces the robot. +x (into the flange) is
+  every bolt's axis.
+  - `flange_base` (fixed to the world): the blind flange (270 mm diameter, 20 mm thick, painted blue), a gasket line,
+    the pipe's flange, its hub, the pipe (140 mm diameter) running +x, a saddle support on the table, the six nuts
+    behind the pipe flange, and the six ArUco markers.
+  - **Bolts:** M20-size, on a 60 mm radius bolt circle. Bolt k sits at clock angle 30° + 60°·k seen from the robot
+    (clockwise from 12 o'clock): bolt 0 at 1 o'clock, 1 at 3, 2 at 5, 3 at 7, 4 at 9, 5 at 11. Each is
+    `bolt_<k>_slide_joint` (prismatic, −0.020 to 0 m) → `bolt_<k>_carriage` → `bolt_<k>_spin_joint` (revolute) →
+    `bolt_<k>_link` (shank and hex head). Slide 0 = tight (head seated on the flange face); negative = loosened,
+    the head that far out. Spin positive = clockwise seen from the head = tightening. The spin joint's friction is
+    the thread friction. Start: even bolts 8 mm loose, odd bolts tight (set by the plugin's `initial_slide`).
+  - **Hex head:** 32 mm across flats, 12 mm thick, its face at x = −0.012 in the bolt link. Its collision is three
     boxes (32 × 18.5 mm, turned 0°, 60°, 120° about the axis) whose union is the hexagon; DART has no prism shape.
     Frictionless: it is turned by the socket's form fit, and the socket slides freely along it. A dark mark across
     the face shows its rotation.
-  - Slide 0 means the screw is half inserted; positive slide moves it in.
-  - The spin joint's friction is the thread friction.
-  - A `JointStatePublisher` publishes `/screw/joint_states` at 100 Hz.
-  - **ArUco marker** on `screw_base`, standing on top of the nut and facing the robot (−x):
-    - Dictionary `DICT_4X4_50`, ID 0, 0.03 m square (black border included), on a white backing plate that leaves a
-      7.5 mm white margin.
-    - Fixed offset: the marker centre is 0.08 m straight above the nut centre (on the screw axis), at world
-      (3.00, 2.00, 1.13); the marker face is at x = 2.999. The screw slides through the nut, but its axis never
-      moves, so the marker always sits 0.08 m above the screw axis. The screw head (slide 0) is at x = 2.844.
-    - Marker axes (OpenCV pose convention): x = world −y, y = world +z, z (out of the marker) = world −x.
-    - Self-lit (emissive): the sun shines towards −x, so this face would otherwise be dark.
-    - Texture: `worlds/materials/textures/aruco_4x4_50_id0.png`.
-    - The D435 sees it only if its pitch is reduced: at the mounted 0.83 rad (about 48° down) the top of the image
-      ends at the screw head. With 0.54 rad, a test camera at the D435's position detected ID 0 at 0.65 m, about
-      22 px across.
+  - **ArUco markers:** one per bolt, `DICT_4X4_50`, id = the bolt's number, 30 mm square (black border included) on
+    a 42 mm white backing (6 mm quiet zone), both self-lit (the sun shines towards −x, so this face would otherwise
+    be dark). Marker k sits 45 mm radially OUT from bolt k's centre (centre on a 105 mm radius), turned so that its
+    top edge points away from the flange centre. So for every marker the same rule finds its bolt: in the marker's
+    own frame (OpenCV: x right, y up, z out of the marker), bolt axis = marker centre − 0.045 m · y, direction −z.
+    The marker surface is 3 mm in front of the flange face. Textures:
+    `worlds/materials/textures/aruco_4x4_50_id<k>.png`.
+  - **Seen by the D435:** upright, the camera (tilted 0.83 rad down on the torso) shows the flange only up to about
+    1.08 m, so the upper markers are cut off. Leaned back 0.35 rad at the waist (the task does this to look), it
+    shows up to about 1.2 m: all six markers, about 20 px across, 0.67–0.70 m away.
+  - **Placement:** low enough to be seen, high enough that the tool's battery, 0.175 m below the socket, clears the
+    table at the lowest bolts (1.018 m); 3.5 cm left of the tool standing on the table.
+  - A `JointStatePublisher` publishes all twelve bolt joints on `/screw/joint_states` at 100 Hz.
 - **`power_tool`:** a pistol-grip screwdriver on c1 at (2.70, 1.80), with its own links:
   - `tool_base_link`: battery and handle.
   - `tool_barrel_link`: the barrel.
@@ -42,9 +48,10 @@ Source: [worlds/warehouse_floor.sdf](../../worlds/warehouse_floor.sdf) · Folder
     hole 36 mm across flats and 12 mm deep: 2 mm clearance a side over the head, about ±17° of play. Frictionless.
   - Frames `grasp_frame` (handle centre) and `tool_tip_frame` (the socket bottom, where the head face rests:
     chuck x = 0.08).
-  - The socket turns the head through physics contacts only; nothing else transmits torque.
-- **`ScrewToolSystem` plugin settings:** model, link, joint and collision names; screw pitch 10 mm/rev; the
+  - The socket turns a bolt's head through physics contacts only; nothing else transmits torque.
+- **`ScrewToolSystem` plugin settings:** `bolt_model` and one `<bolt>` per bolt (`id`, `name`, `initial_slide`);
+  tool link, joint and collision names; thread pitch 2.5 mm/rev and travel −0.020 to 0; the
   collision prefixes (`head_collision`, `socket`) and `hex_sides`; the seating tolerances (lateral 4 mm, angle 6°,
   axial 6 mm: the head at least 6 mm into the socket); the motor (`motor_gain` 0.25 N m per rad/s,
-  `motor_max_torque` 2 N m); the manual-drive gain; thread stiffness; slide range; and the
+  `motor_max_torque` 2 N m); the manual-drive gain; thread stiffness; and the
   palm parent link and offset (`right_wrist_yaw_link`, 0.0415 −0.003 0).

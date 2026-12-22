@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Send one command to the screw-and-nut mechanism and print its status.
+"""Send one command to the manual bolt drive (screw_controller.py) and print its status.
 
-  python3 screw_cmd.py MOVE IN
-  python3 screw_cmd.py MOVE OUT
+  python3 screw_cmd.py BOLT 2                # select bolt 2 (the one beside ArUco marker 2)
+  python3 screw_cmd.py MOVE IN               # tighten the selected bolt (until it is tight)
+  python3 screw_cmd.py MOVE OUT              # loosen it (until the end of its travel)
   python3 screw_cmd.py ROTATE CLOCKWISE
   python3 screw_cmd.py ROTATE ANTICLOCKWISE
   python3 screw_cmd.py STOP
-  python3 screw_cmd.py SET POSITION 0.05     # metres; 0 = half inserted, + = further in (-0.10 .. +0.12)
+  python3 screw_cmd.py SET POSITION -0.005   # metres; 0 = tight, - = head that far out (-0.020 .. 0)
+  python3 screw_cmd.py BOLT 4 SET POSITION 0 # select and command at once
   python3 screw_cmd.py STATUS                # just print the status
 
-Same as: ros2 topic pub --once /screw/command std_msgs/msg/String "data: 'MOVE IN'"
+Same as: ros2 topic pub --once /screw/command std_msgs/msg/String "data: 'BOLT 2 MOVE IN'"
 """
 import sys
 import time

@@ -1,21 +1,36 @@
 #!/usr/bin/env python3
-"""Power-tool task for the G1: walk to table c1, pick up the power screwdriver, drive the screw IN / OUT, put it back.
+"""Power-tool task for the G1 at the bolted flange on table c1: find the bolts by their ArUco markers, pick up the
+power screwdriver, tighten / loosen the bolts asked for, put the tool back.
+
+Which bolt is which comes from the camera only: every bolt has an ArUco marker beside it (DICT_4X4_50, id = the bolt's
+number) at a fixed 45 mm radially out from the bolt's centre; the robot leans back, finds the markers in the D435
+colour image, takes each marker's pose from the depth image and goes from the marker to its bolt by that fixed
+offset, then refines the bolt's centre on its hex head (scripts/flange_vision.py). Bolt k is the one beside marker k.
 
 Commands on /task/command (std_msgs/String, case-insensitive):
-  START TASK            the whole sequence: walk, pick up, align, engage, screw in, screw out, withdraw, put back
-  WALK TO TABLE         plan a collision-free path (A* around the known crates/tables and walls) and walk it
-  PICK UP POWER TOOL    reach, open hand, move around the handle, close, attach (grasp joint), lift
-  ALIGN WITH SCREW      bring the hex socket onto the screw axis, a few centimetres short of the hex head
-  ENGAGE TOOL           turn the chuck until the socket's hexagon lines up with the head's, then push the socket
-                        onto the head along the axis (jogging the motor if the rim lands on the head face)
-  SCREW IN [rev/s]      run the tool clockwise (drives the screw in); follows the head as it moves
-  SCREW OUT [rev/s]     run it anticlockwise
+  TIGHTEN <id> [<id> ...]   e.g. TIGHTEN 2, TIGHTEN 0 2 4, TIGHTEN ALL (every marker found): locate the bolts (if not
+                            yet), pick up the tool, for each: line the socket up, fit it on the head, drive until the
+                            bolt is tight (the motor stalls), back off; then put the tool back
+  LOOSEN <id> [<id> ...]    the same, driving anticlockwise `loosen_turns` turns (default 3 = 7.5 mm)
+  START TASK                locate, then tighten every bolt whose head the camera sees standing out (loose)
+  LOCATE BOLTS              lean back, find the markers, report each bolt (position, how far its head stands out)
+  WALK TO TABLE             plan a collision-free path (A* around the known crates/tables and walls) and walk it
+  PICK UP POWER TOOL        reach, open hand, move around the handle, close, attach (grasp joint), lift
+  SELECT BOLT <id>          the bolt the commands below work on (TIGHTEN / LOOSEN set it too)
+  ALIGN WITH BOLT           bring the hex socket onto the bolt's axis, a few centimetres short of the hex head
+  ENGAGE TOOL               turn the chuck until the socket's hexagon lines up with the head's, then push the socket
+                            onto the head along the axis (jogging the motor if the rim lands on the head face)
+  SCREW IN [rev/s]          tighten the selected bolt (until it stalls); SCREW OUT [rev/s]: loosen it loosen_turns
   SET TOOL SPEED <rev/s>
-  STOP TOOL             motor off at once
-  RELEASE TOOL          withdraw from the screw, put the tool back where it was, open the hand, let go
-  ABORT                 stop everything (walking, motor); the arm holds where it is
+  STOP TOOL                 motor off at once
+  RELEASE TOOL              withdraw from the bolt, put the tool back where it was, open the hand, let go
+  ABORT                     stop everything (walking, motor); the arm holds where it is
 
 What does what:
+  bolts              the D435 (/d435/image, /d435/depth_image, /d435/camera_info) and flange_vision.py; the camera
+                     pose from the pelvis odometry and the measured waist joints. Looking needs the torso leaned
+                     back (waist pitch, sent with the arm targets): the walker allows that with the pelvis mounted
+                     (fixed_base, the default)
   walking            the existing learned policy (g1_walker.py) through /cmd_vel
   arm                IK on Unitree's URDF (g1_arm_kinematics.py), closed-loop on the measured palm / tool-tip poses
                      from the ScrewToolSystem plugin, sent to the walker's /g1/arm_targets
@@ -24,6 +39,7 @@ What does what:
   motor              the chuck joint, /power_tool/motor), socket-head contact, seating and hex phase; its
                      status is on /power_tool/status and the poses on /power_tool/poses
   torque transfer    physics only: the socket's walls push on the head's flats
+  tight / turns      the tool's own chuck: tight = the motor stalls on the seated bolt; turns = chuck angle
 Status: /task/state (std_msgs/String).
 """
 import heapq
@@ -38,14 +54,15 @@ from nav_msgs.msg import Odometry
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
-from sensor_msgs.msg import JointState
+from sensor_msgs.msg import CameraInfo, Image, JointState
 from std_msgs.msg import Bool, Float64, String
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import flange_vision as fv  # noqa: E402
 from g1_arm_kinematics import ARM, WAIST, RightArm, axis_angle, pose_matrix, quat_to_matrix, rot_error  # noqa: E402
 
 # ---- the scene (worlds/warehouse_floor.sdf): static obstacles as (cx, cy, half x, half y, yaw)
-OBSTACLES = [(3.0, 2.0, 0.4, 0.4, 0.0),      # table c1 (screw-and-nut mechanism and power tool on it)
+OBSTACLES = [(3.0, 2.0, 0.4, 0.4, 0.0),      # table c1 (bolted flange and power tool on it)
              (-2.5, 3.0, 0.4, 0.4, 0.4),     # table c2
              (1.0, -3.5, 0.6, 0.4, 0.0)]     # table c3
 BAY = 7.9                                    # walls at +-8 m (0.2 m thick)
@@ -64,6 +81,10 @@ FINGERS_CLOSED = {"right_hand_index_0_joint": 0.5, "right_hand_index_1_joint": 0
                   "right_hand_thumb_1_joint": -0.5, "right_hand_thumb_2_joint": -0.5}
 PALM_TO_GRASP = np.array([0.11, 0.045, 0.0])  # handle centre in the palm frame (same as the plugin's palm_to_grasp)
 SOCKET_DEPTH = 0.012  # the hex socket's walls past its bottom (tool_tip_frame): the head goes this far in
+LOOK_LEAN = -0.35     # waist pitch (rad, - = back) to look at the flange: the D435 is tilted down 0.83 rad on the
+                      # torso, which upright shows the table only up to ~1.08 m at the flange; leaned back, to ~1.2 m
+LOOSE_PROTRUSION = 0.002  # a head standing out of the flange more than this is loose (START TASK tightens it)
+FULLY_OUT_PROTRUSION = 0.0185  # a head out this far is at the end of its 20 mm thread (LOOSEN skips it)
 DRIVE_STANDOFF = 0.002  # socket bottom this far off the head face while driving (the head 10 mm in)
 ARM_REST = np.array([0.0, -0.2, 0.0, 0.8, 0.0, 0.0, 0.0])   # comfortable posture, used as IK seed / null space
 # right arm tucked: hand low at the side (Unitree's default stance arm). The walker's own arm hold (all zero) points
@@ -146,11 +167,9 @@ class PowerToolTask(Node):
         super().__init__("power_tool_task")
         p = lambda n, d: self.declare_parameter(n, d).value  # noqa: E731
         self.tool_speed = p("tool_speed", 1.0)        # rev/s
-        self.screw_travel = p("screw_travel", 0.03)   # m driven in, then out, by START TASK
-        # slide range the right arm can follow the head over from the staging spot (past +0.06 the elbow is straight
-        # and the socket slips off the head); SCREW IN / OUT stop at these
-        self.reach_in = p("screw_reach_in", 0.05)
-        self.reach_out = p("screw_reach_out", -0.05)
+        self.loosen_turns = p("loosen_turns", 3.0)     # turns LOOSEN backs a bolt out
+        self.bolt_pitch = p("bolt_pitch", 0.0025)      # m per turn: the plugin's <pitch> in the world file
+        self.gazebo_camera = p("gazebo_camera", True)  # half-pixel principal point of Gazebo's camera_info
         self.walk_speed = p("walk_speed", 0.3)        # m/s
         self.arm = RightArm()
 
@@ -159,6 +178,8 @@ class PowerToolTask(Node):
         self.poses = {}       # name -> (p, R) from the plugin
         self.tool = {}        # plugin status
         self.job, self.job_name, self.info = None, "idle", "ready"
+        self.reply = "-"          # what happened to the last command (accepted / refused and why): in /task/state
+        self.logged_phase = None  # the last phase printed to the terminal
         self.q_cmd = None     # arm joint command being sent
         self.palm_goal = None  # last commanded palm pose (world) of a move
         self.arm_active = False
@@ -172,12 +193,23 @@ class PowerToolTask(Node):
         self.tip_ip, self.tip_ir, self.tip_ia = np.zeros(3), np.zeros(3), 0.0  # tip servo integrators
         self.motor = 0.0
         self.home_grasp = None  # where the tool was picked up (to put it back)
+        self.waist_cmd = None   # waist targets sent with the arm's (leaning back to look), None = the walker's
+        self.img = self.depth = self.cam_k = None  # latest D435 frames
+        self.cam = fv.CameraChain()
+        self.detector = fv.MarkerDetector()
+        self.bolts = {}         # marker / bolt id -> what the camera found (flange_vision.fuse), world frame
+        self.target = None      # the bolt being worked on
+        self.face_shift = 0.0   # how far the target's head has moved along its axis since it was seen (m, + = in)
 
         self.create_subscription(JointState, "/g1/joint_states", self.on_joints, qos_profile_sensor_data)
         self.create_subscription(Odometry, "/g1/odom", self.on_odom, 10)
         self.create_subscription(String, "/power_tool/poses", self.on_poses, 10)
         self.create_subscription(String, "/power_tool/status", self.on_status, 10)
         self.create_subscription(String, "/task/command", self.on_command, 10)
+        self.create_subscription(Image, "/d435/image", lambda m: setattr(self, "img", m), qos_profile_sensor_data)
+        self.create_subscription(Image, "/d435/depth_image", lambda m: setattr(self, "depth", m),
+                                 qos_profile_sensor_data)
+        self.create_subscription(CameraInfo, "/d435/camera_info", self.on_camera_info, qos_profile_sensor_data)
         self.pub_cmd_vel = self.create_publisher(Twist, "/cmd_vel", 10)
         self.pub_arm = self.create_publisher(JointState, "/g1/arm_targets", 10)
         self.pub_motor = self.create_publisher(Float64, "/power_tool/motor", 10)
@@ -186,7 +218,8 @@ class PowerToolTask(Node):
         self.pub_fingers = {n: self.create_publisher(Float64, f"/g1/{n}/cmd", 10) for n in FINGERS_OPEN}
         self.create_timer(1.0 / RATE, self.tick)
         self.create_timer(0.5, self.report)
-        self.get_logger().info("power tool task ready; commands on /task/command (START TASK, WALK TO TABLE, ...)")
+        self.get_logger().info("power tool task ready; commands on /task/command (TIGHTEN <id>, LOOSEN <id>, "
+                               "LOCATE BOLTS, START TASK, ...)")
 
     # ---------------------------------------------------------------- inputs
     def on_joints(self, m):
@@ -202,18 +235,63 @@ class PowerToolTask(Node):
             v = [float(x) for x in vals.split(",")]
             self.poses[name] = (np.array(v[:3]), quat_to_matrix(*v[3:7]))
 
+    def on_camera_info(self, m):
+        K = np.array(m.k).reshape(3, 3)
+        self.cam_k = fv.corrected_k(K) if self.gazebo_camera else K
+
     def on_status(self, m):
         self.tool = dict(kv.split("=", 1) for kv in m.data.split())
 
+    def busy(self, text):
+        """a job is running: refuse a command that would start another one (it used to cancel the running job
+        without a word, so a second command sent while the first was still working undid it)"""
+        if self.job is None:
+            return False
+        self.reply = f"REFUSED {text}: busy with {self.job_name} ({self.info}); wait for it or send ABORT"
+        self.get_logger().warn(self.reply)
+        return True
+
+    def accept(self, text):
+        self.reply = f"ACCEPTED {text}"
+        self.get_logger().info(f"command: {text}")
+
     def on_command(self, msg):
-        words = msg.data.strip().upper().split()
+        text = msg.data.strip()
+        words = text.upper().split()
+        if words and words[0] in ("TIGHTEN", "LOOSEN"):
+            rest = words[1:]
+            if rest and rest[0] in ("BOLT", "BOLTS"):
+                rest = rest[1:]
+            if rest == ["ALL"]:
+                ids = "all"
+            elif rest and all(w.isdigit() for w in rest):
+                ids = [int(w) for w in rest]
+            else:
+                self.reply = (f"REFUSED {text}: give the marker numbers, e.g. {words[0]} 2 or "
+                              f"{words[0]} 0 2 4 or {words[0]} ALL")
+                self.get_logger().warn(self.reply)
+                return
+            if self.busy(text):
+                return
+            self.start(self.bolt_job(words[0], ids), " ".join(words))
+            self.accept(text)
+            return
+        if len(words) == 3 and words[:2] == ["SELECT", "BOLT"] and words[2].isdigit():
+            self.target, self.face_shift = int(words[2]), 0.0
+            self.info = f"bolt {self.target} selected" + ("" if self.target in self.bolts else
+                                                          " (not located yet: LOCATE BOLTS)")
+            self.get_logger().info(self.info)
+            self.reply = f"ACCEPTED {text}"
+            return
         cmd = " ".join(words)
         num = None
         if words and words[-1].replace(".", "", 1).replace("-", "", 1).isdigit():
             num, cmd = float(words[-1]), " ".join(words[:-1])
         jobs = {"START TASK": self.full_sequence, "RUN FULL SEQUENCE": self.full_sequence,
+                "LOCATE BOLTS": self.locate_bolts, "FIND MARKERS": self.locate_bolts,
                 "WALK TO TABLE": self.walk_to_table, "PICK UP POWER TOOL": self.pick_up, "PICK UP": self.pick_up,
-                "ALIGN WITH SCREW": self.align, "ENGAGE TOOL": self.engage, "RELEASE TOOL": self.release}
+                "ALIGN WITH BOLT": self.align, "ALIGN WITH SCREW": self.align, "ENGAGE TOOL": self.engage,
+                "RELEASE TOOL": self.release}
         if cmd in ("STOP TOOL", "STOP"):
             self.set_motor(0.0)
             if self.job_name.startswith("SCREW"):
@@ -231,21 +309,28 @@ class PowerToolTask(Node):
             if self.motor:
                 self.set_motor(math.copysign(self.tool_speed * 2 * math.pi, self.motor))
         elif cmd in ("SCREW IN", "SCREW OUT"):
+            if self.busy(text):
+                return
             if num:
                 self.tool_speed = abs(num)
-            self.start(self.screw(+1 if cmd == "SCREW IN" else -1, None), cmd)
+            self.start(self.screw(+1) if cmd == "SCREW IN" else self.screw(-1, self.loosen_turns), cmd)
         elif cmd in jobs:
+            if self.busy(text):
+                return
             self.start(jobs[cmd](), cmd)
         else:
-            self.get_logger().warn(f"unknown command '{msg.data}'")
+            self.reply = f"REFUSED {text}: unknown command"
+            self.get_logger().warn(self.reply)
             return
-        self.get_logger().info(f"command: {msg.data.strip()}")
+        self.accept(text)
 
     def start(self, gen, name):
         if self.job is not None:
             self.job.close()
         if not name.startswith("SCREW"):
             self.set_motor(0.0)
+        if self.job is not None and self.waist_cmd is not None:
+            self.waist_cmd = None  # a job stopped while leaning back: the walker straightens the torso again
         self.job, self.job_name = gen, name
 
     # ---------------------------------------------------------------- outputs
@@ -271,7 +356,10 @@ class PowerToolTask(Node):
 
     def send_arm(self):
         if self.q_cmd is not None:
-            self.pub_arm.publish(JointState(name=ARM, position=[float(v) for v in self.q_cmd]))
+            names, pos = list(ARM), [float(v) for v in self.q_cmd]
+            if self.waist_cmd is not None:
+                names, pos = names + WAIST, pos + [float(v) for v in self.waist_cmd]
+            self.pub_arm.publish(JointState(name=names, position=pos))
 
     def step_tuck(self, max_joint_speed=0.6):
         """one tick of moving the right arm to ARM_TUCK (joint space, rate limited); True once there"""
@@ -289,7 +377,7 @@ class PowerToolTask(Node):
             yield
 
     def release_arm(self):
-        self.arm_active, self.q_cmd, self.palm_goal = False, None, None
+        self.arm_active, self.q_cmd, self.palm_goal, self.waist_cmd = False, None, None, None
         self.pub_arm.publish(JointState())  # the walker holds the arm again
 
     def tick(self):
@@ -297,12 +385,14 @@ class PowerToolTask(Node):
             try:
                 next(self.job)
             except StopIteration:
-                self.info = f"{self.job_name} done"
+                summary = self.info[len("TASK COMPLETE: "):] if self.info.startswith("TASK COMPLETE: ") else ""
+                self.info = f"{self.job_name} done" + (f": {summary}" if summary else "")
                 self.get_logger().info(self.info)
                 self.job, self.job_name = None, "idle"
             except Abort as e:
                 self.set_motor(0.0)
                 self.stop_walking()
+                self.waist_cmd = None  # aborted while leaning back: the walker straightens the torso
                 if isinstance(e, Fell):  # the walker respawns the robot: hand it back a free, empty arm
                     self.station = False
                     self.fingers(FINGERS_OPEN)
@@ -310,6 +400,10 @@ class PowerToolTask(Node):
                 self.info = f"{self.job_name} FAILED: {e}"
                 self.get_logger().error(self.info)
                 self.job, self.job_name = None, "idle"
+        phase = self.info.split(",")[0]
+        if self.job is not None and phase != self.logged_phase:  # each new phase / step in the launch terminal
+            self.logged_phase = phase
+            self.get_logger().info(f"[{self.job_name}] {self.info}")
         if self.job is not None and self.station:  # only while a job runs: idle, /cmd_vel is free for teleop
             self.keep_station()
         if self.arm_active:
@@ -349,9 +443,11 @@ class PowerToolTask(Node):
         tilt = (math.degrees(math.acos(max(-1.0, min(1.0, self.poses["tool_grasp"][1][2, 2]))))
                 if "tool_grasp" in self.poses else float("nan"))
         self.pub_state.publish(String(data=(
-            f"job={self.job_name.replace(' ', '_')} info=\"{self.info}\" attached={t.get('attached', '?')} "
+            f"job={self.job_name.replace(' ', '_')} info=\"{self.info}\" reply=\"{self.reply}\" attached={t.get('attached', '?')} "
             f"contact={t.get('contact', '?')} aligned={t.get('aligned', '?')} engaged={t.get('engaged', '?')} "
-            f"screw_pos={float(t.get('slide', 'nan')):+.4f} lateral_mm={float(t.get('lateral', 'nan')) * 1000:.1f} "
+            f"target={self.target if self.target is not None else '-'} on_bolt={t.get('bolt', '?')} "
+            f"bolts_seen={','.join(str(k) for k in sorted(self.bolts)) or '-'} "
+            f"lateral_mm={float(t.get('lateral', 'nan')) * 1000:.1f} "
             f"angle_deg={float(t.get('angle_deg', 'nan')):.1f} motor_rev_s={self.motor / (2 * math.pi):+.2f} "
             f"tool_tilt_deg={tilt:.1f}")))
 
@@ -368,12 +464,14 @@ class PowerToolTask(Node):
 
     def wait_for_data(self):
         for _ in range(int(30 * RATE)):
-            if self.base is not None and all(n in self.q for n in WAIST + ARM) and "screw_head" in self.poses:
+            if self.base is not None and all(n in self.q for n in WAIST + ARM) and "tool_tip" in self.poses \
+                    and "chuck_angle" in self.tool:
                 return
             yield
         missing = [k for k, ok in (("odometry /g1/odom", self.base is not None),
                                    ("arm joints /g1/joint_states", all(n in self.q for n in WAIST + ARM)),
-                                   ("screw pose /power_tool/poses", "screw_head" in self.poses)) if not ok]
+                                   ("tool pose /power_tool/poses", "tool_tip" in self.poses),
+                                   ("tool status /power_tool/status", "chuck_angle" in self.tool)) if not ok]
         raise Abort("no data from the robot / plugin: missing " + ", ".join(missing))
 
     def pelvis(self):
@@ -461,8 +559,14 @@ class PowerToolTask(Node):
         return T[:3, 3], T[:3, :3]
 
     def screw_frame(self):
-        p, R = self.poses["screw_head"]
-        return p, R, R[:, 0]  # head face centre, orientation, axis (+x of the screw link)
+        """the target bolt as the camera saw it: head face centre (moved along the axis by what the tool has turned
+        it since), None, axis (into the flange)"""
+        if self.target not in self.bolts:
+            raise Abort(f"bolt {self.target} has not been located (LOCATE BOLTS)")
+        b = self.bolts[self.target]
+        ax = b["axis"]
+        face = b["face"] if b["face"] is not None else b["bolt"] - ax * (fv.HEAD_HEIGHT - fv.MARKER_LIFT)
+        return face + ax * self.face_shift, None, ax
 
     def tip_target(self, standoff):
         """tip on the screw axis, `standoff` metres before the head face (negative = pressing in), socket coaxial and
@@ -617,6 +721,78 @@ class PowerToolTask(Node):
         self.info = f"PHASE 1 APPROACH: at the table ({p[0]:.2f}, {p[1]:.2f}, yaw {math.degrees(yaw):.0f} deg)"
         yield from self.wait(2.0)
 
+    def lean(self, pitch, speed=0.3, timeout=10.0):
+        """move the waist pitch to `pitch` (rate limited), the arm held where it is; True once the torso is there"""
+        if self.q_cmd is None:
+            self.q_cmd = self.arm_q()
+        self.arm_active = True
+        w = self.waist_q()
+        cur = np.array(self.waist_cmd if self.waist_cmd is not None else [w[0], w[1], w[2]], float)
+        goal = np.array([0.0, 0.0, pitch])
+        for _ in range(int(timeout * RATE)):
+            self.check_upright()
+            cur = cur + np.clip(goal - cur, -speed / RATE, speed / RATE)
+            self.waist_cmd = cur
+            if np.allclose(cur, goal) and abs(self.waist_q()[2] - pitch) < 0.03:
+                return True
+            yield
+        return False
+
+    def camera_pose(self):
+        return self.pelvis() @ self.cam.pelvis_to_camera(self.q)
+
+    def locate_bolts(self, frames=8, timeout=20.0):
+        """lean back, find the ArUco markers, and from each the bolt beside it (flange_vision); straighten up"""
+        yield from self.wait_for_data()
+        if self.at_stand() and not self.station:
+            self.hold_here()
+        self.info = "PHASE 0 LOOKING: leaning back to see the flange"
+        leaned = yield from self.lean(LOOK_LEAN)
+        if not leaned:
+            self.get_logger().warn(f"the torso did not lean back (waist pitch {self.waist_q()[2]:+.2f} rad: the walker "
+                                   f"takes waist targets only with fixed_base); looking from here")
+        yield from self.wait(1.0)  # settle
+        self.info = "PHASE 0 LOOKING: finding the ArUco markers"
+        samples, got, seen_frames = {}, 0, 0
+        last = None
+        for _ in range(int(timeout * RATE)):
+            self.check_upright()
+            if got >= frames:
+                break
+            if self.img is not None and self.img is not last and self.depth is not None and self.cam_k is not None:
+                last = self.img
+                try:
+                    m = fv.measure(self.cam_k, fv.image_to_bgr(self.img), fv.depth_to_m(self.depth), self.detector)
+                except ValueError as e:
+                    raise Abort(f"camera image: {e}")
+                T = self.camera_pose()
+                for k, v in m.items():
+                    samples.setdefault(k, []).append(fv.to_world(T, v))
+                got += 1
+                seen_frames += bool(m)
+            yield
+        self.info = "PHASE 0 LOOKING: straightening up"
+        yield from self.lean(0.0)
+        self.waist_cmd = None
+        if got == 0:
+            raise Abort("no images from the D435 (/d435/image, /d435/depth_image, /d435/camera_info)")
+        found = {k: fv.fuse(v) for k, v in samples.items() if len(v) >= max(2, got // 2)}
+        self.bolts.update(found)
+        if not found:
+            raise Abort(f"no ArUco marker seen in {got} frames")
+        parts = []
+        for k in sorted(found):
+            b = found[k]
+            pr = b["protrusion"]
+            state = "?" if pr is None else ("tight" if pr < LOOSE_PROTRUSION else f"loose, head {pr * 1000:.1f} mm out")
+            parts.append(f"bolt {k} at ({b['bolt'][0]:.3f}, {b['bolt'][1]:.3f}, {b['bolt'][2]:.3f}) {state}")
+            self.get_logger().info(f"marker {k}: centre ({b['centre'][0]:.3f}, {b['centre'][1]:.3f}, "
+                                   f"{b['centre'][2]:.3f}), bolt by the marker offset ({b['bolt_marker'][0]:.3f}, "
+                                   f"{b['bolt_marker'][1]:.3f}, {b['bolt_marker'][2]:.3f}), refined ({b['bolt'][0]:.3f}, "
+                                   f"{b['bolt'][1]:.3f}, {b['bolt'][2]:.3f}) [{b['method']}, {b['frames']} frames], "
+                                   f"{state}")
+        self.info = "PHASE 0 LOOKING: " + "; ".join(parts)
+
     def pick_up(self):
         yield from self.wait_for_data()
         if self.tool.get("attached") == "1":
@@ -678,23 +854,27 @@ class PowerToolTask(Node):
         yield from self.wait_for_data()
         if self.tool.get("attached") != "1":
             raise Abort("not holding the tool: PICK UP POWER TOOL first")
+        self.screw_frame()  # the target must be known
         self.set_motor(0.0)
-        self.info = "PHASE 3 POSITIONING: towards the screw"
-        p, R = self.tip_target(0.10)  # well clear of the head first
-        p_palm, R_palm = self.palm_for_tip(p + np.array([0, 0, 0.03]), R)
+        self.info = f"PHASE 3 POSITIONING: towards bolt {self.target}"
+        # well clear of the head first (the socket's rim 58 mm short of it). Not further back: the palm is 0.30 m
+        # behind the tip, and from 100 mm the hand had to come within 15 cm of the chest, where the arm cannot hold
+        # the tool level in front of the upper bolts
+        p, R = self.tip_target(0.07)
+        p_palm, R_palm = self.palm_for_tip(p + np.array([0, 0, 0.02]), R)
         yield from self.move_palm(p_palm, R_palm, speed=0.06, tol=0.03, rot_tol=0.15)
         p_palm, R_palm = self.palm_for_tip(p, R)
         yield from self.move_palm(p_palm, R_palm, speed=0.04, tol=0.02, rot_tol=0.1)
         # onto the axis 45 mm back first (the socket's rim, 12 mm ahead of the tip, then clears the head by 33 mm,
         # more than the arm ever swings while settling: the 50 mm wide socket must not catch on the side of the
         # head), then in along the axis to 30 mm
-        self.info = "PHASE 3 POSITIONING: aligning the socket with the screw axis"
+        self.info = f"PHASE 3 POSITIONING: aligning the socket with bolt {self.target}'s axis"
         try:
             yield from self.servo_tip(0.045, tip_tol=0.005, settle=0.3)
         except Abort:
             # still swinging about the axis: start the integrators afresh and give it one more go
             self.tip_ip, self.tip_ir, self.tip_ia = np.zeros(3), np.zeros(3), 0.0
-            self.info = "PHASE 3 POSITIONING: aligning the socket with the screw axis (second try)"
+            self.info = f"PHASE 3 POSITIONING: aligning the socket with bolt {self.target}'s axis (second try)"
             yield from self.servo_tip(0.045, tip_tol=0.005, settle=0.3)
         yield from self.servo_tip(0.03)
         t = self.tool
@@ -747,8 +927,10 @@ class PowerToolTask(Node):
             for _ in range(int(1.5 * RATE)):
                 yield from self._servo_once(-0.002)
             t = self.tool
+            if t.get("engaged") == "1" and t.get("bolt") != str(self.target):
+                raise Abort(f"the socket went onto bolt {t.get('bolt')}, not bolt {self.target}")
             if t.get("engaged") == "1":
-                self.info = (f"PHASE 4 CONTACT: socket on the head, {SOCKET_DEPTH * 1000 - float(t['axial']) * 1000:.1f} mm "
+                self.info = (f"PHASE 4 CONTACT: socket on bolt {self.target}'s head, {SOCKET_DEPTH * 1000 - float(t['axial']) * 1000:.1f} mm "
                              f"deep, lateral {float(t['lateral']) * 1000:.1f} mm, angle {float(t['angle_deg']):.1f} deg: "
                              f"ready to drive")
                 return
@@ -761,25 +943,42 @@ class PowerToolTask(Node):
         self.servo_step(standoff)
         yield
 
-    def screw(self, direction, travel):
-        """run the tool; the socket turns the head (physics), the hand follows the head, holding the socket bottom
-        2 mm off the head face (the head stays 10 mm deep in the socket; pressing on it would only add friction
-        and slow the motor). Stops on
-        STOP TOOL, travel done, or the socket coming off the head."""
+    def chuck_angle(self):
+        return float(self.tool.get("chuck_angle", "nan"))
+
+    def screw(self, direction, turns=None):
+        """run the tool on the selected bolt; the socket turns the head (physics), the hand follows the head along
+        its axis (pitch x the chuck's turns), holding the socket bottom 2 mm off the head face (the head stays 10 mm
+        deep in the socket; pressing on it would only add friction and slow the motor).
+        direction +1 tightens until the bolt is tight: the head seats on the flange and the motor stalls (the chuck
+        stops at full torque); -1 loosens `turns` turns (counted on the chuck). Also stops on STOP TOOL, the bolt's end
+        of travel or the socket coming off the head."""
         yield from self.wait_for_data()
+        self.screw_frame()
         if self.tool.get("engaged") != "1":
             yield from self.engage()  # backs off, re-aligns on the axis and fits the socket again
-        s0 = float(self.tool["slide"])
-        if (direction > 0 and s0 >= self.reach_in) or (direction < 0 and s0 <= self.reach_out):
-            raise Abort(f"the screw is at {s0 * 1000:+.1f} mm, the limit of the arm's reach that way")
-        self.set_motor(direction * self.tool_speed * 2 * math.pi)
-        self.info = f"PHASE 5 OPERATION: screwing {'IN' if direction > 0 else 'OUT'} at {self.tool_speed:.2f} rev/s"
-        lost = drift = 0
-        while True:
+        w_cmd = direction * self.tool_speed * 2 * math.pi
+        a0 = a_prev = self.chuck_angle()
+        f0 = self.face_shift
+        # the head cannot go further in than it stood out when the camera saw it (+ 1 mm): bounds the estimate if
+        # the chuck turns without the bolt
+        pr = self.bolts[self.target]["protrusion"]
+        max_in = (pr + 0.001) if pr is not None else None
+        self.set_motor(w_cmd)
+        what = "tightening" if direction > 0 else "loosening"
+        self.info = f"PHASE 5 OPERATION: {what} bolt {self.target} at {self.tool_speed:.2f} rev/s"
+        lost = drift = stalled = 0
+        result = "stopped"
+        for k in range(int(120 * RATE)):
             yield from self._servo_once(DRIVE_STANDOFF)
             t = self.tool
-            s = float(t["slide"])
-            moved = (s - s0) * direction
+            a = self.chuck_angle()
+            if math.isfinite(a) and t.get("engaged") == "1":
+                self.face_shift += self.bolt_pitch * (a - a_prev) / (2 * math.pi)  # + turn = head further in
+                if max_in is not None:
+                    self.face_shift = min(self.face_shift, max_in)
+            a_prev = a
+            turned = (a - a0) / (2 * math.pi) * direction
             if t.get("engaged") != "1":
                 lost += 1
                 if lost > 1.0 * RATE:  # the socket is off the head: give up after 1 s
@@ -788,8 +987,14 @@ class PowerToolTask(Node):
                                 f"lateral {float(t['lateral']) * 1000:.1f} mm, axial {float(t['axial']) * 1000:.1f} mm, angle {float(t['angle_deg']):.1f} deg)")
             else:
                 lost = 0
-            if t.get("blocked") == "1":
-                self.info = "PHASE 5 OPERATION: end of the screw's travel"
+            # stalled: the chuck (nearly) stopped while the motor pushes; tight when tightening, the end of the
+            # thread when loosening
+            if k > 1.0 * RATE and abs(float(t.get("chuck_w", 0))) < 0.15 * abs(w_cmd):
+                stalled += 1
+            else:
+                stalled = 0
+            if stalled > 0.5 * RATE:
+                result = "tight" if direction > 0 else "at the end of its travel"
                 break
             # stop cleanly before the socket comes off: seating degrading (75 % of the plugin's tolerances) or the
             # arm out of reach of the moving head
@@ -800,22 +1005,76 @@ class PowerToolTask(Node):
                 drift = 0
             if drift > 0.2 * RATE:
                 self.set_motor(0.0)
-                self.get_logger().warn(
-                    f"stopping at {s * 1000:+.1f} mm: the arm cannot keep the socket on the head any further (lateral "
-                    f"{float(t['lateral']) * 1000:.1f} mm, axial {float(t['axial']) * 1000:.1f} mm, "
-                    f"angle {float(t['angle_deg']):.1f} deg, IK residual "
-                    f"{self.last_ik[0] * 1000:.0f} mm)")
+                raise Abort(f"the arm cannot keep the socket on the head (lateral {float(t['lateral']) * 1000:.1f} mm, "
+                            f"axial {float(t['axial']) * 1000:.1f} mm, angle {float(t['angle_deg']):.1f} deg, IK "
+                            f"residual {self.last_ik[0] * 1000:.0f} mm)")
+            if direction < 0 and turns is not None and turned >= turns:
+                result = f"loosened {turned:.2f} turns"
                 break
-            if travel is not None and moved >= travel:
-                break
-            if (direction > 0 and s >= self.reach_in) or (direction < 0 and s <= self.reach_out):
-                self.get_logger().info(f"screw at {s * 1000:+.1f} mm: limit of the arm's reach, stopping")
-                break
-            self.info = (f"PHASE 5 OPERATION: screwing {'IN' if direction > 0 else 'OUT'}, moved "
-                         f"{moved * 1000:.1f} mm, screw at {s * 1000:+.1f} mm")
+            self.info = (f"PHASE 5 OPERATION: {what} bolt {self.target}, {turned:.2f} turns, head moved "
+                         f"{(self.face_shift - f0) * 1000:+.1f} mm")
+        else:
+            result = "timed out"
         self.set_motor(0.0)
         yield from self.wait(0.5)
-        self.info = f"PHASE 6 COMPLETION: tool stopped, screw at {float(self.tool['slide']) * 1000:+.1f} mm"
+        self.info = (f"PHASE 6 COMPLETION: bolt {self.target} {result} ({(self.chuck_angle() - a0) / (2 * math.pi):+.2f} "
+                     f"turns, head moved {(self.face_shift - f0) * 1000:+.1f} mm)")
+        self.get_logger().info(self.info)
+        return result
+
+    def withdraw(self, standoff=0.06):
+        """back the socket off the head along the bolt's axis"""
+        self.set_motor(0.0)
+        yield from self.servo_tip(standoff, tip_tol=0.01, rot_tol=0.1, axial_tol=0.01, settle=0.0)
+
+    def bolt_job(self, action, ids):
+        """TIGHTEN / LOOSEN: the bolts by their marker ids, in the order given"""
+        yield from self.wait_for_data()
+        if not self.at_stand():
+            yield from self.walk_to_table()
+        yield from self.locate_bolts()  # always a fresh look: bolts may have been turned since the last one
+        if ids == "all":
+            ids = sorted(self.bolts)
+        missing = [i for i in ids if i not in self.bolts]
+        if missing:
+            raise Abort(f"no marker with id {', '.join(map(str, missing))} found (seen: "
+                        f"{', '.join(map(str, sorted(self.bolts))) or 'none'})")
+        done = []
+        if action == "TIGHTEN":  # nothing to do on a bolt whose head the camera sees seated
+            skip = [i for i in ids if self.bolts[i]["protrusion"] is not None
+                    and self.bolts[i]["protrusion"] <= LOOSE_PROTRUSION]
+        else:  # a bolt already backed out to the end of its thread can't be loosened further
+            skip = [i for i in ids if self.bolts[i]["protrusion"] is not None
+                    and self.bolts[i]["protrusion"] >= FULLY_OUT_PROTRUSION]
+        for i in skip:
+            msg = f"bolt {i} already {'tight' if action == 'TIGHTEN' else 'loose'}, skipped"
+            self.get_logger().warn(msg)
+            done.append(msg)
+        ids = [i for i in ids if i not in skip]
+        if not ids:
+            self.info = f"TASK COMPLETE: {'; '.join(done)} (nothing to do)"
+            return
+        yield from self.pick_up()
+        for i in ids:
+            self.target, self.face_shift = i, 0.0
+            yield from self.align()
+            yield from self.engage()
+            if action == "TIGHTEN":
+                r = yield from self.screw(+1)
+            else:
+                r = yield from self.screw(-1, self.loosen_turns)
+            done.append(f"bolt {i} {r}")
+            # what the bolt's head did is known from the chuck: keep it for the next look at this bolt
+            b = self.bolts[i]
+            if b["face"] is not None:
+                b["face"] = b["face"] + b["axis"] * self.face_shift
+                if b["protrusion"] is not None:
+                    b["protrusion"] -= self.face_shift
+            self.face_shift = 0.0
+            self.info = f"PHASE 6 COMPLETION: {'; '.join(done)}; backing off"
+            yield from self.withdraw()
+        yield from self.release()
+        self.info = f"TASK COMPLETE: {'; '.join(done)}"
 
     def release(self):
         yield from self.wait_for_data()
@@ -858,15 +1117,16 @@ class PowerToolTask(Node):
         self.info = "PHASE 6 COMPLETION: tool released, arm tucked (ABORT hands the arm back to the walker)"
 
     def full_sequence(self):
+        """START TASK: find the bolts, then tighten every one whose head the camera sees standing out"""
         yield from self.walk_to_table()
-        yield from self.pick_up()
-        yield from self.align()
-        yield from self.engage()
-        yield from self.screw(+1, self.screw_travel)
-        yield from self.screw(-1, self.screw_travel)
-        yield from self.release()
-        self.info = "TASK COMPLETE"
-
+        yield from self.locate_bolts()
+        loose = [k for k, b in sorted(self.bolts.items())
+                 if b["protrusion"] is not None and b["protrusion"] > LOOSE_PROTRUSION]
+        if not loose:
+            self.info = "TASK COMPLETE: every bolt seen is tight"
+            return
+        self.get_logger().info(f"loose bolts: {loose}")
+        yield from self.bolt_job("TIGHTEN", loose)
 
 def main():
     rclpy.init()

@@ -1,4 +1,4 @@
-# Gazebo Harmonic system plugin for the screw-and-nut mechanism and the power tool.
+# Gazebo Harmonic system plugin for the bolted flange joint and the power tool.
 #   cmake -S plugins/screw_tool -B plugins/screw_tool/build && cmake --build plugins/screw_tool/build
 # The launch file builds it if it is missing and adds plugins/screw_tool/build to GZ_SIM_SYSTEM_PLUGIN_PATH.
 cmake_minimum_required(VERSION 3.16)

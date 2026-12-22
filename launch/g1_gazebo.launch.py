@@ -63,26 +63,35 @@ def launch_setup(context):
               "/d435/camera_info@sensor_msgs/msg/CameraInfo[gz.msgs.CameraInfo",
               "/d435/points@sensor_msgs/msg/PointCloud2[gz.msgs.PointCloudPacked"]
     bridge += [f"/g1/{j}/cmd@std_msgs/msg/Float64]gz.msgs.Double" for j in joints]
-    # screw-and-nut mechanism on table c1 (model screw_nut_mechanism in the world file)
-    bridge += ["/screw/drive_vel@std_msgs/msg/Float64]gz.msgs.Double",
-               "/screw/joint_states@sensor_msgs/msg/JointState[gz.msgs.Model"]
-    # power tool on table c1, driven through the ScrewToolSystem world plugin (plugins/screw_tool)
-    bridge += ["/power_tool/motor@std_msgs/msg/Float64]gz.msgs.Double",
-               "/power_tool/grasp@std_msgs/msg/Bool]gz.msgs.Boolean",
-               "/power_tool/status@std_msgs/msg/String[gz.msgs.StringMsg",
-               "/power_tool/poses@std_msgs/msg/String[gz.msgs.StringMsg"]
+    # the bolted flange and the power tool on table c1 (ScrewToolSystem world plugin, plugins/screw_tool): in a
+    # bridge of their own, started once the world is loaded. Bridged from launch start (before the world plugin
+    # advertised them), one of these topics now and then never got through for the whole run (/power_tool/poses
+    # silent while /power_tool/status flowed: 1 launch in 4, and 4 in 6 in a bridge of their own started at once);
+    # a bridge started after the plugin is up got them every time. The task cannot work without them.
+    tool_bridge = ["/screw/drive_vel@std_msgs/msg/Float64]gz.msgs.Double",
+                   "/screw/drive_bolt@std_msgs/msg/Int32]gz.msgs.Int32",
+                   "/screw/joint_states@sensor_msgs/msg/JointState[gz.msgs.Model",
+                   "/power_tool/motor@std_msgs/msg/Float64]gz.msgs.Double",
+                   "/power_tool/grasp@std_msgs/msg/Bool]gz.msgs.Boolean",
+                   "/power_tool/status@std_msgs/msg/String[gz.msgs.StringMsg",
+                   "/power_tool/poses@std_msgs/msg/String[gz.msgs.StringMsg"]
+    # Gazebo's own create service, with a long timeout: loading the 49 meshes takes longer than the 5 s
+    # ros_gz_sim's create waits. It answers once the world (and its plugins) is loaded.
+    spawn = ExecuteProcess(output="screen", cmd=[
+        "gz", "service", "-s", f"/world/{WORLD_NAME}/create", "--reqtype", "gz.msgs.EntityFactory",
+        "--reptype", "gz.msgs.Boolean", "--timeout", "60000",
+        "--req", f'sdf_filename: "{urdf_file}" name: "g1" pose: {{position: {{x: {spawn_x} y: {spawn_y} '
+                 f'z: {spawn_z}}}}}'])
     return [
         ExecuteProcess(cmd=["gz", "sim", "-r", world] if gui else ["gz", "sim", "-r", "-s", world],
                        output="screen"),
-        # Gazebo's own create service, with a long timeout: loading the 49 meshes takes longer than the 5 s
-        # ros_gz_sim's create waits
-        TimerAction(period=3.0, actions=[ExecuteProcess(output="screen", cmd=[
-            "gz", "service", "-s", f"/world/{WORLD_NAME}/create", "--reqtype", "gz.msgs.EntityFactory",
-            "--reptype", "gz.msgs.Boolean", "--timeout", "60000",
-            "--req", f'sdf_filename: "{urdf_file}" name: "g1" pose: {{position: {{x: {spawn_x} y: {spawn_y} '
-                     f'z: {spawn_z}}}}}'])]),
+        TimerAction(period=3.0, actions=[spawn]),
         Node(package="ros_gz_bridge", executable="parameter_bridge", name="g1_bridge", output="screen",
              arguments=bridge, parameters=[{"use_sim_time": True}], remappings=[("/g1/tf", "/tf")]),
+        # started once the world is up (the spawn call has returned), so the plugin's topics already exist
+        RegisterEventHandler(OnProcessExit(target_action=spawn, on_exit=[
+            Node(package="ros_gz_bridge", executable="parameter_bridge", name="tool_bridge", output="screen",
+                 arguments=tool_bridge, parameters=[{"use_sim_time": True}])])),
         Node(package="robot_state_publisher", executable="robot_state_publisher", output="screen",
              parameters=[{"robot_description": urdf, "use_sim_time": True}],
              remappings=[("joint_states", "/g1/joint_states")]),
@@ -91,12 +100,12 @@ def launch_setup(context):
                             "-p", f"fixed_base:={str(fixed_base).lower()}"],
                        output="screen",
                        condition=IfCondition(LaunchConfiguration("walker"))),
-        # screw-and-nut controller: commands on /screw/command (MOVE IN, MOVE OUT, ROTATE CLOCKWISE, ...)
+        # manual bolt drive: commands on /screw/command (BOLT <id>, MOVE IN, MOVE OUT, SET POSITION, ...)
         ExecuteProcess(cmd=["python3", os.path.join(ROOT, "scripts", "screw_controller.py"), "--ros-args",
                             "-p", "use_sim_time:=true"],
                        output="screen",
                        condition=IfCondition(LaunchConfiguration("screw"))),
-        # power-tool task: commands on /task/command (START TASK, WALK TO TABLE, PICK UP POWER TOOL, ...)
+        # power-tool task: commands on /task/command (TIGHTEN <id>, LOOSEN <id>, LOCATE BOLTS, START TASK, ...)
         ExecuteProcess(cmd=["python3", os.path.join(ROOT, "scripts", "power_tool_task.py"), "--ros-args",
                             "-p", "use_sim_time:=true"],
                        output="screen",

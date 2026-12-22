@@ -7,7 +7,7 @@ Every command, each in its own section: what it does, when to use it, what you'l
 - [1. One-time setup](#1-one-time-setup)
 - [2. Start the simulation](#2-start-the-simulation)
 - [3. Power-tool task commands](#3-power-tool-task-commands)
-- [4. Screw commands (without the robot)](#4-screw-commands-without-the-robot)
+- [4. Bolt commands (without the robot)](#4-bolt-commands-without-the-robot)
 - [5. Other commands](#5-other-commands)
 - [6. Watching what happens](#6-watching-what-happens)
 - [7. Stopping](#7-stopping)
@@ -58,11 +58,11 @@ ros2 launch ~/ws_livox/src/g1_gazebo_teleop/launch/g1_gazebo.launch.py
 ```
 
 - **What it does:**
-  - Builds the screw plugin if needed and starts Gazebo with `worlds/warehouse_floor.sdf`.
-  - Spawns the G1 **mounted in place** at (2.30, 2.00), facing table c1, with the screw-and-nut mechanism and the
-    power tool on the table.
-  - Starts the ROS↔Gazebo bridge, `g1_walker.py` (holds the stance), `screw_controller.py` and
-    `power_tool_task.py`.
+  - Builds the plugin if needed and starts Gazebo with `worlds/warehouse_floor.sdf`.
+  - Spawns the G1 **mounted in place** at (2.30, 2.00), facing table c1, with the bolted flange (six bolts, an
+    ArUco marker beside each) and the power tool on the table.
+  - Starts the ROS↔Gazebo bridges, `g1_walker.py` (holds the stance), `screw_controller.py` (manual bolt drive)
+    and `power_tool_task.py`.
 - **Ready when** the terminal prints `power tool task ready` and `fixed base: holding the stance`.
 - **Why `ros2 daemon stop`:** it clears ROS discovery left over from an earlier run.
 
@@ -72,11 +72,11 @@ Add any of these to the launch command, e.g. `... g1_gazebo.launch.py gui:=false
 
 | Argument | Default | Details |
 |---|---|---|
-| `fixed_base:=true\|false` | `true` | `true`: the pelvis is fixed to the world; the robot can't walk or fall and only uses its arm. `false`: free-standing robot balanced by the walking policy; it can walk, and START TASK walks or steps up to the table. Less reliable: the policy can fall near the table. |
+| `fixed_base:=true\|false` | `true` | `true`: the pelvis is fixed to the world; the robot can't walk or fall and only uses its arm (and leans back at the waist to look at the flange). `false`: free-standing robot balanced by the walking policy; it can walk, and the bolt commands walk or step up to the table first. Less reliable: the policy can fall near the table, and it cannot lean back, so the camera sees only the lower markers (bolts 2 and 3). |
 | `spawn_x:=<m> spawn_y:=<m>` | `2.05`, `2.00` | Where the robot appears, facing +x. With `fixed_base:=true` and the defaults, the robot is placed at the working spot (2.30, 2.00). |
 | `gui:=true\|false` | `true` | `false` runs Gazebo without its window (headless). |
 | `walker:=true\|false` | `true` | Start `g1_walker.py`. Without it nothing holds the joints. |
-| `screw:=true\|false` | `true` | Start `screw_controller.py`, which section 4 needs. |
+| `screw:=true\|false` | `true` | Start `screw_controller.py` (manual bolt drive), which section 4 needs. |
 | `task:=true\|false` | `true` | Start `power_tool_task.py`, which section 3 needs. |
 | `world:=<file>` | `worlds/warehouse_floor.sdf` | Another world file. |
 
@@ -86,23 +86,69 @@ Add any of these to the launch command, e.g. `... g1_gazebo.launch.py gui:=false
 ros2 launch ~/ws_livox/src/g1_gazebo_teleop/launch/g1_gazebo.launch.py fixed_base:=false spawn_x:=0 spawn_y:=0
 ```
 
-- **Use it for** walking with the keyboard (section 5) or START TASK including the walk to the table.
+- **Use it for** walking with the keyboard (section 5) or a task including the walk to the table.
 
 ---
 
 ## 3. Power-tool task commands
 
 All task commands go through `scripts/task_cmd.py`. It sends the command on `/task/command` and prints the task's
-state. Each command runs as one job:
-- The next command replaces the running job; STOP TOOL and ABORT act at once.
-- Send the next step only once `STATUS` shows `... done`.
-- If a step fails, the state shows `<COMMAND> FAILED: <reason>`.
+state. Each command runs as one job, **one job at a time**:
+- The script first prints the task's answer: `ACCEPTED TIGHTEN 2`, or `REFUSED TIGHTEN 2: busy with LOOSEN 3
+  (PHASE 2 PICKUP: ...); wait for it or send ABORT`. A command that would start a job while another is running is
+  refused, never queued; the running job carries on. Wait for it, or send `ABORT` first.
+- Always accepted, even while a job runs: `STATUS`, `ABORT`, `STOP TOOL`, `SET TOOL SPEED`, `SELECT BOLT`.
+- Every phase of the running job is printed in the launch terminal, e.g.
+  `[TIGHTEN 2] PHASE 3 POSITIONING: towards bolt 2`. A job ends with `<COMMAND> done` (with a summary such as
+  `bolt 3 already tight, skipped`) or `<COMMAND> FAILED: <reason>`.
+- A whole `TIGHTEN`/`LOOSEN` of one bolt takes about 2 minutes of simulated time. With the Gazebo window open, or
+  with other simulations running, the sim runs slower than real time and this can take several minutes of wall
+  time: watch the launch terminal rather than sending the command again.
 
 Equivalent without the script:
 
 ```bash
-ros2 topic pub --once /task/command std_msgs/msg/String "data: 'PICK UP POWER TOOL'"
+ros2 topic pub --once /task/command std_msgs/msg/String "data: 'TIGHTEN 2'"
 ```
+
+**How the robot knows which bolt is which:** only from the camera. Each of the six bolts has an ArUco marker
+(`DICT_4X4_50`) beside it whose number is the bolt's number, 45 mm radially out from the bolt's centre, its top edge
+pointing away from the flange centre. The robot leans back, finds the markers in the D435 image (`/d435/image`), gets
+each marker's pose from the depth image, goes from the marker to its bolt by that fixed 45 mm, and refines the centre
+on the bolt's hex head. Bolt 0 is at 1 o'clock (seen from the robot), then clockwise: 1 at 3, 2 at 5, 3 at 7, 4 at
+9, 5 at 11. At start, bolts 0, 2 and 4 are 8 mm loose and 1, 3 and 5 are tight.
+
+### `TIGHTEN <id> [<id> ...]`
+
+```bash
+python3 scripts/task_cmd.py TIGHTEN 2         # the bolt beside marker 2
+python3 scripts/task_cmd.py TIGHTEN 0 2 4     # several, in this order
+python3 scripts/task_cmd.py TIGHTEN ALL       # every bolt whose marker is found
+```
+
+- **What it does:**
+  1. LOCATE BOLTS (always: a fresh look, since bolts may have been turned since the last one). A bolt the camera
+     sees already seated is skipped (`bolt 3 already tight, skipped`); if nothing is left to do, the job ends here
+     without touching the tool.
+  2. PICK UP POWER TOOL, unless the tool is already in the hand.
+  3. For each bolt: ALIGN WITH BOLT → ENGAGE TOOL → drive it clockwise until it is **tight** (the head seats on the
+     flange and the motor stalls) → back the socket off 6 cm.
+  4. RELEASE TOOL (puts the tool back).
+- **You see:** `PHASE 0 LOOKING` … `PHASE 3 POSITIONING: towards bolt 2` … `PHASE 5 OPERATION: tightening bolt 2,
+  1.85 turns, head moved +4.6 mm` … `TASK COMPLETE: bolt 2 tight`.
+- **Fails with:** `no marker with id 7 found (seen: 0, 1, 2, 3, 4, 5)`, or any of the step failures below.
+- **Also:** `TIGHTEN BOLT 2`.
+
+### `LOOSEN <id> [<id> ...]`
+
+```bash
+python3 scripts/task_cmd.py LOOSEN 3
+python3 scripts/task_cmd.py LOOSEN 1 3 5
+```
+
+- **What it does:** the same as TIGHTEN, but drives the bolt **anticlockwise** for `loosen_turns` turns (default
+  3, which is 7.5 mm: the thread pitch is 2.5 mm), counted on the tool's chuck.
+- **You see:** `loosening bolt 3, 1.50 turns, head moved -3.8 mm` … `TASK COMPLETE: bolt 3 loosened 3.00 turns`.
 
 ### `START TASK`
 
@@ -110,12 +156,27 @@ ros2 topic pub --once /task/command std_msgs/msg/String "data: 'PICK UP POWER TO
 python3 scripts/task_cmd.py START TASK
 ```
 
-- **What it does:** runs the whole sequence: WALK TO TABLE → PICK UP POWER TOOL → ALIGN WITH SCREW → ENGAGE TOOL →
-  SCREW IN 30 mm → SCREW OUT 30 mm → RELEASE TOOL.
-- **When:** any time the robot isn't holding the tool. With the mounted robot the walk is skipped.
-- **You see:** `PHASE 1 APPROACH`, then `PHASE 2 PICKUP`, … `PHASE 6 COMPLETION`, then `START TASK done`. About
-  80 s with the mounted robot.
+- **What it does:** WALK TO TABLE (skipped with the mounted robot) → LOCATE BOLTS → TIGHTEN every bolt whose head
+  the camera sees standing out more than 2 mm.
+- **You see:** the LOCATE BOLTS report, then the TIGHTEN steps for the loose bolts, then `TASK COMPLETE: ...`, or
+  `TASK COMPLETE: every bolt seen is tight`.
 - **Same as:** `RUN FULL SEQUENCE`.
+
+### `LOCATE BOLTS`
+
+```bash
+python3 scripts/task_cmd.py LOCATE BOLTS
+```
+
+- **What it does (phase 0, LOOKING):** leans the torso back 0.35 rad at the waist (the D435 is tilted down on the
+  torso; upright it sees only the lower part of the flange), takes 8 frames, finds the markers, and straightens
+  up. For every marker: its centre, the bolt by the 45 mm rule, the bolt refined on its head, and whether the head
+  is seated (tight) or how far it stands out.
+- **You see:** `PHASE 0 LOOKING: bolt 0 at (2.844, 1.970, 1.122) loose, head 8.0 mm out; bolt 1 at ... tight; ...`.
+  The node's log has the details per marker.
+- **Same as:** `FIND MARKERS`.
+- **Needs** the mounted robot (`fixed_base:=true`) to lean back; otherwise it looks from upright and finds only the
+  lower markers.
 
 ### `STATUS`
 
@@ -126,17 +187,19 @@ python3 scripts/task_cmd.py STATUS
 - **What it does:** prints the latest state and sends nothing.
 - **Example output:**
   ```
-  job=PICK_UP_POWER_TOOL info="PHASE 2 PICKUP: around the handle" attached=0 contact=0 aligned=0 engaged=0
-  screw_pos=+0.0000 lateral_mm=213.5 angle_deg=4.1 motor_rev_s=+0.00 tool_tilt_deg=0.2
+  job=TIGHTEN_2 info="PHASE 5 OPERATION: tightening bolt 2, 1.85 turns, head moved +4.6 mm" attached=1 contact=1
+  aligned=1 engaged=1 target=2 on_bolt=2 bolts_seen=0,1,2,3,4,5 lateral_mm=0.0 angle_deg=0.1 motor_rev_s=+1.00
+  tool_tilt_deg=0.4
   ```
 - **What the fields mean:**
   - `attached`: the tool is held (grasp joint).
-  - `contact`: the socket touches the screw head (physics contacts).
-  - `aligned`: the socket is on the screw axis with the head inside it.
+  - `contact`: the socket touches the bolt head (physics contacts).
+  - `aligned`: the socket is on the bolt's axis with the head inside it.
   - `engaged`: the socket has stayed seated on the head (the hexagons are locked together).
-  - `screw_pos`: slide position in metres (0 = half in, + = further in).
-  - `lateral_mm`: socket distance from the screw axis.
-  - `angle_deg`: tool angle to the screw axis.
+  - `target`: the bolt being worked on; `on_bolt`: the bolt the socket is on, or nearest to.
+  - `bolts_seen`: the markers found so far.
+  - `lateral_mm`: socket distance from the bolt's axis.
+  - `angle_deg`: tool angle to the bolt's axis.
 
 ### `WALK TO TABLE`
 
@@ -172,19 +235,28 @@ python3 scripts/task_cmd.py PICK UP POWER TOOL
 - **Fails with:** `the tool is out of reach: WALK TO TABLE first`, `arm did not reach the target (...)`, or
   `grasp not made (...)` or `the tool came loose`.
 
-### `ALIGN WITH SCREW`
+### `SELECT BOLT <id>`
 
 ```bash
-python3 scripts/task_cmd.py ALIGN WITH SCREW
+python3 scripts/task_cmd.py SELECT BOLT 2
 ```
 
-- **What it does (phase 3, POSITIONING):** brings the tool 10 cm short of the screw head, then servoes the socket
-  onto the screw axis (its bottom 3 cm, its rim 18 mm before the head), with the tool upright and coaxial. While the
-  socket is off the axis it is held further back, so it cannot catch on the side of the head. If it is still
-  swinging after 15 s, it starts the servo afresh once.
-- **When:** holding the tool (`attached=1`).
-- **You see:** `towards the screw` → `aligning the socket with the screw axis` →
-  `aligned, socket 18 mm from the head, lateral 0.9 mm, angle 0.1 deg`.
+- **What it does:** picks the bolt that ALIGN WITH BOLT, ENGAGE TOOL and SCREW IN/OUT work on, for running the
+  steps one by one. TIGHTEN and LOOSEN set it themselves. The bolt must have been located (LOCATE BOLTS).
+
+### `ALIGN WITH BOLT`
+
+```bash
+python3 scripts/task_cmd.py ALIGN WITH BOLT
+```
+
+- **What it does (phase 3, POSITIONING):** brings the tool 7 cm short of the selected bolt's head (where the camera
+  saw it), then servoes the socket onto the bolt's axis, first 45 mm back, then 30 mm (its rim 18 mm before the
+  head), with the tool upright and coaxial. If it is still swinging after 15 s, it starts the servo afresh once.
+- **When:** holding the tool (`attached=1`) and a bolt selected.
+- **You see:** `towards bolt 2` → `aligning the socket with bolt 2's axis` →
+  `aligned, socket 18 mm from the head, lateral 0.3 mm, angle 0.1 deg`.
+- **Same as:** `ALIGN WITH SCREW`.
 
 ### `ENGAGE TOOL`
 
@@ -197,10 +269,10 @@ python3 scripts/task_cmd.py ENGAGE TOOL
   2. Pushes the socket along the axis at 5 mm/s until the head is seated in it (`engaged=1`).
   3. If the rim lands on the head face instead, jogs the motor back and forth while pressing lightly, so the socket
      drops on.
-  4. Presses lightly for 1.5 s and checks it stays seated. Retries up to 3 times.
-- **When:** after ALIGN WITH SCREW (it realigns by itself if needed).
+  4. Presses lightly for 1.5 s and checks it stays seated, on the selected bolt. Retries up to 3 times.
+- **When:** after ALIGN WITH BOLT (it realigns by itself if needed).
 - **You see:** `lining the socket up with the hex head` → `pushing the socket onto the head` →
-  `socket on the head, 12.0 mm deep, lateral 1.7 mm, angle 0.3 deg: ready to drive`, with `engaged=1`.
+  `socket on bolt 2's head, 12.0 mm deep, lateral 0.2 mm, angle 0.1 deg: ready to drive`, with `engaged=1`.
 
 ### `SCREW IN [rev/s]`
 
@@ -209,18 +281,17 @@ python3 scripts/task_cmd.py SCREW IN          # at the current tool speed (defau
 python3 scripts/task_cmd.py SCREW IN 0.5      # at 0.5 rev/s (also becomes the tool speed)
 ```
 
-- **What it does (phase 5, OPERATION):** runs the tool **clockwise**, which drives the screw **in** (10 mm per
-  turn). It fits the socket first if needed. The hand follows the screw head as it moves, keeping the socket
-  pressed on.
-- **Torque:** physics only. The motor turns the socket (a DC motor's torque-speed line: 0.25 N m per rad/s short of the commanded
-  speed, 1.6 N m stall at 1 rev/s; the screw needs about 0.12 N m, so it runs at about 0.93 rev/s) and the socket's walls turn
-  the head; the plugin adds nothing. While driving, `phase_deg` sits at about ±17° (the socket's play taken up)
-  and `screw_w` matches `chuck_w`.
-- **Stops by itself** when:
-  - the screw reaches +50 mm (the arm's reach), or the end of the screw's travel;
-  - the socket starts to come off the head;
-  - you send STOP TOOL.
-- **You see:** `screwing IN, moved 10.9 mm, screw at +10.9 mm`, with `engaged=1` and `screw_pos` rising.
+- **What it does (phase 5, OPERATION):** runs the tool **clockwise**, which tightens the selected bolt (2.5 mm per
+  turn), until it is tight. It fits the socket first if needed. The hand follows the head along its axis (the
+  chuck's turns × the pitch), keeping the socket on.
+- **Torque:** physics only. The motor turns the socket (a DC motor's torque-speed line: 0.25 N m per rad/s short of
+  the commanded speed, 1.6 N m stall at 1 rev/s; a free-running bolt needs about 0.12 N m, so it turns at about
+  0.93 rev/s) and the socket's walls turn the head; the plugin adds nothing. While driving, `phase_deg` sits at
+  about ±17° (the socket's play taken up) and `screw_w` matches `chuck_w`.
+- **Tight:** when the head seats on the flange the bolt can't turn further; the chuck stops at full torque, and the
+  task stops the motor once the chuck has stood still for 0.5 s.
+- **Stops by itself** when the bolt is tight, the socket starts to come off the head, or you send STOP TOOL.
+- **You see:** `tightening bolt 2, 1.85 turns, head moved +4.6 mm`, then `bolt 2 tight`.
 
 ### `SCREW OUT [rev/s]`
 
@@ -229,9 +300,9 @@ python3 scripts/task_cmd.py SCREW OUT
 python3 scripts/task_cmd.py SCREW OUT 1.5
 ```
 
-- **What it does:** the same as SCREW IN, but **anticlockwise**: drives the screw **out**. It stops at −50 mm (the
-  arm's reach) or the end of travel.
-- **You see:** `screw_pos` falling.
+- **What it does:** the same as SCREW IN, but **anticlockwise**: loosens the bolt by `loosen_turns` turns (or until
+  the end of its travel, 20 mm out).
+- **You see:** `loosening bolt 2, ... head moved -3.8 mm`.
 
 ### `SET TOOL SPEED <rev/s>`
 
@@ -239,7 +310,7 @@ python3 scripts/task_cmd.py SCREW OUT 1.5
 python3 scripts/task_cmd.py SET TOOL SPEED 1.5
 ```
 
-- **What it does:** sets the motor speed for the next SCREW IN/OUT. If the tool is already running, the speed
+- **What it does:** sets the motor speed for the next tightening / loosening. If the tool is already running, the speed
   changes at once.
 
 ### `STOP TOOL`
@@ -259,7 +330,7 @@ python3 scripts/task_cmd.py RELEASE TOOL
 ```
 
 - **What it does (phase 6, COMPLETION):**
-  1. Motor off; pulls the socket off the head, 8 cm back along the axis.
+  1. Motor off; pulls the socket off the head, 8 cm back along the bolt's axis.
   2. Carries the tool back to where it was picked up and lowers it onto the table.
   3. Releases the grasp and opens the hand.
   4. Withdraws and tucks the arm.
@@ -281,23 +352,34 @@ Set when starting the node by hand. The launch uses the defaults.
 | Parameter | Default | Meaning |
 |---|---|---|
 | `tool_speed` | `1.0` | Motor speed in rev/s |
-| `screw_travel` | `0.03` | Metres driven in, then out, by START TASK |
-| `screw_reach_in` / `screw_reach_out` | `0.05` / `-0.05` | Screw positions where SCREW IN / OUT stop (arm reach) |
+| `loosen_turns` | `3.0` | Turns LOOSEN and SCREW OUT back a bolt out (2.5 mm each) |
+| `bolt_pitch` | `0.0025` | Thread pitch in m per turn (must match the plugin's `pitch` in the world file) |
+| `gazebo_camera` | `true` | Correct Gazebo's half-pixel principal point in `camera_info` (`false` for a real camera) |
 | `walk_speed` | `0.3` | Walking speed in m/s (`fixed_base:=false`) |
 
 ---
 
-## 4. Screw commands (without the robot)
+## 4. Bolt commands (without the robot)
 
-These drive the screw directly, as if turned by hand, through `scripts/screw_cmd.py` → `/screw/command` →
-`screw_controller.py`. The thread always holds: the screw moves 10 mm per turn, at 10 mm/s (1 rev/s) by default,
-with smooth acceleration. While the power tool is engaged on the screw, these commands are ignored.
+These turn one bolt directly, as if by hand, through `scripts/screw_cmd.py` → `/screw/command` →
+`screw_controller.py`. Select the bolt first (`BOLT <id>`, the number of the marker beside it; bolt 0 at start).
+The thread always holds: a bolt moves 2.5 mm per turn, at 2.5 mm/s (1 rev/s) by default, with smooth acceleration.
+While the power tool is engaged on that bolt, these commands are ignored.
 
 Equivalent without the script:
 
 ```bash
-ros2 topic pub --once /screw/command std_msgs/msg/String "data: 'MOVE IN'"
+ros2 topic pub --once /screw/command std_msgs/msg/String "data: 'BOLT 2 MOVE IN'"
 ```
+
+### `BOLT <id>`
+
+```bash
+python3 scripts/screw_cmd.py BOLT 2
+python3 scripts/screw_cmd.py BOLT 4 MOVE OUT       # select and command at once
+```
+
+- **What it does:** selects the bolt the commands below turn (letting go of the previous one).
 
 ### `MOVE IN`
 
@@ -305,8 +387,8 @@ ros2 topic pub --once /screw/command std_msgs/msg/String "data: 'MOVE IN'"
 python3 scripts/screw_cmd.py MOVE IN
 ```
 
-- **What it does:** turns the screw clockwise, so it moves **in**, until STOP or the end of travel (+0.12 m, head
-  seated on the nut).
+- **What it does:** turns the selected bolt clockwise, so it tightens, until STOP or it is tight (0 m, head seated
+  on the flange).
 - **Same as:** `ROTATE CLOCKWISE`, `IN`, `CW`.
 
 ### `MOVE OUT`
@@ -315,7 +397,7 @@ python3 scripts/screw_cmd.py MOVE IN
 python3 scripts/screw_cmd.py MOVE OUT
 ```
 
-- **What it does:** turns the screw anticlockwise, so it moves **out**, until STOP or the end of travel (−0.10 m).
+- **What it does:** turns it anticlockwise, so it loosens, until STOP or the end of travel (−0.020 m, head 20 mm out).
 - **Same as:** `ROTATE ANTICLOCKWISE`, `OUT`, `CCW`.
 
 ### `ROTATE CLOCKWISE` / `ROTATE ANTICLOCKWISE`
@@ -325,7 +407,7 @@ python3 scripts/screw_cmd.py ROTATE CLOCKWISE
 python3 scripts/screw_cmd.py ROTATE ANTICLOCKWISE
 ```
 
-- **What it does:** identical to MOVE IN and MOVE OUT. A screw in a fixed nut can't turn without moving along its
+- **What it does:** identical to MOVE IN and MOVE OUT. A bolt in a fixed nut can't turn without moving along its
   axis.
 
 ### `STOP`
@@ -334,18 +416,18 @@ python3 scripts/screw_cmd.py ROTATE ANTICLOCKWISE
 python3 scripts/screw_cmd.py STOP
 ```
 
-- **What it does:** slows the screw to a stop, then lets go; the thread friction holds it.
+- **What it does:** slows the bolt to a stop, then lets go; the thread friction holds it.
 
 ### `SET POSITION <m>`
 
 ```bash
-python3 scripts/screw_cmd.py SET POSITION 0.05     # 5 cm further in than half-inserted
-python3 scripts/screw_cmd.py SET POSITION 0        # back to half inserted
-python3 scripts/screw_cmd.py SET POSITION -0.05    # 5 cm out
+python3 scripts/screw_cmd.py SET POSITION -0.008   # head 8 mm out (loose)
+python3 scripts/screw_cmd.py SET POSITION 0        # tight
+python3 scripts/screw_cmd.py BOLT 3 SET POSITION -0.005
 ```
 
-- **What it does:** drives the screw to a slide position and slows down to stop within 0.3 mm of it. Valid range
-  −0.10 to +0.12 m; values outside it are clamped, with a warning.
+- **What it does:** drives the selected bolt to a slide position and slows down to stop within 0.2 mm of it. Valid
+  range −0.020 to 0 m; values outside it are clamped, with a warning.
 
 ### `STATUS`
 
@@ -354,7 +436,7 @@ python3 scripts/screw_cmd.py STATUS
 ```
 
 - **What it does:** prints `/screw/state` and sends nothing.
-- **Example output:** `mode=HOLD pos=+0.0500m angle=+31.42rad turns=+5.00 speed=+0.00rev/s`.
+- **Example output:** `bolt=2 mode=HOLD pos=-0.0080m angle=-20.11rad turns=-3.20 speed=+0.00rev/s`.
 
 ---
 
@@ -395,9 +477,10 @@ python3 scripts/power_tool_task.py --ros-args -p use_sim_time:=true -p tool_spee
 | Command | Shows |
 |---|---|
 | `ros2 topic echo /task/state` | Task state, continuously (what `task_cmd.py STATUS` prints once) |
-| `ros2 topic echo /power_tool/status` | Plugin status: attached, contact, aligned, engaged, motor command, chuck speed and motor torque, screw speed, lateral/angle/axial error, hex phase, screw slide and spin, blocked |
-| `ros2 topic echo /power_tool/poses` | Palm, tool grasp, tool tip and screw head poses in the world |
-| `ros2 topic echo /screw/state` | Screw controller status |
+| `ros2 topic echo /power_tool/status` | Plugin status: attached, contact, aligned, engaged, the bolt the socket is on, motor command, chuck speed, angle and motor torque, bolt speed, lateral/angle/axial error, hex phase, that bolt's slide and spin, blocked, and every bolt's slide (`slides`) |
+| `ros2 topic echo /power_tool/poses` | Palm, tool grasp and tool tip poses in the world, and the true bolt head poses (`truth_bolt_<id>`, for checking; the task doesn't use them) |
+| `ros2 topic echo /screw/state` | Manual bolt drive status |
+| `ros2 run rqt_image_view rqt_image_view /d435/image` | What the robot's camera sees (the markers, during LOCATE BOLTS) |
 | `ros2 topic echo /g1/odom --field pose.pose.position` | Robot position |
 | `ros2 topic hz /g1/joint_states` | Joint-state rate: about 200 Hz with the setup line, about 870 Hz without |
 | `gz model -m g1 -p` | True pose of the robot in Gazebo (`power_tool` for the tool) |

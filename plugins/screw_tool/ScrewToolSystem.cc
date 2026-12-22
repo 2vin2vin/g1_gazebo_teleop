@@ -1,39 +1,49 @@
-// ScrewToolSystem: world system for the screw-and-nut mechanism and the power tool (worlds/warehouse_floor.sdf).
+// ScrewToolSystem: world system for the bolted flange joint and the power tool (worlds/warehouse_floor.sdf).
+//
+// The bolts: every <bolt> of the plugin's SDF (id, name, initial_slide) is a pair of joints <name>_slide_joint
+// (prismatic) and <name>_spin_joint (revolute) with the bolt link <name>_link, in the model <bolt_model>. The id is
+// the number of the ArUco marker beside the bolt (the robot finds bolts by their markers; this plugin only uses it
+// to label its reports).
 //
 // Every physics step (1 kHz) it:
-//  * enforces the screw thread: the slide joint follows the spin joint, slide = pitch * spin / (2 pi)
-//    (a velocity servo on the prismatic joint), so the screw only advances by turning;
+//  * enforces each bolt's thread: the slide joint follows the spin joint, slide = pitch * spin / (2 pi)
+//    (a velocity servo on the prismatic joint), so a bolt only advances by turning; at start it puts every bolt at
+//    its initial_slide (0 = tight, - = loosened);
 //  * runs the power tool's motor as a DC motor: torque = clamp(gain * (w_cmd - w_chuck), +-max) on the chuck
-//    joint (a torque-speed line: stall torque gain * w_cmd). The tool's hex socket turns the screw's hex head through
-//    physics contacts alone: this plugin applies no torque between the tool and the screw, and the reaction
+//    joint (a torque-speed line: stall torque gain * w_cmd). The tool's hex socket turns a bolt's hex head through
+//    physics contacts alone: this plugin applies no torque between the tool and the bolt, and the reaction
 //    torque reaches the tool body (and the hand holding it) through the chuck joint;
-//  * reports the socket's state: contact (physics contacts between any socket* collision of the chuck and any
-//    head_collision* of the screw), seated / engaged (held, coaxial, the head inside the socket) and the hex phase
-//    (the socket's rotation relative to the head modulo 60 deg: 0 = the hexagons line up and the socket slides on);
-//  * drives the screw by torque from the manual drive (/screw/drive_vel, from screw_controller.py), only while the
-//    socket is not on the head; the thread's friction (joint friction in the world file) holds the screw when
-//    nothing turns it;
-//  * stops the screw at the ends of its travel (the head seated on the nut, or the tip at the nut): the spin joint
-//    is held, and a socket still driving it that way stalls its motor;
+//  * reports the socket's state for the bolt the socket is on (or nearest to, across its axis): contact (physics
+//    contacts between any socket* collision of the chuck and any head_collision* of a bolt), seated / engaged
+//    (held, coaxial, the head inside the socket) and the hex phase (the socket's rotation relative to the head
+//    modulo 60 deg: 0 = the hexagons line up and the socket slides on);
+//  * drives one bolt by torque from the manual drive (/screw/drive_vel, the bolt chosen on /screw/drive_bolt, from
+//    screw_controller.py), only while the socket is not on that bolt; the thread's friction (joint friction in
+//    the world file) holds a bolt when nothing turns it;
+//  * stops a bolt at the ends of its travel (the head seated on the flange = tight, or fully loosened): the spin
+//    joint is held, and a socket still driving it that way stalls its motor;
 //  * attaches / detaches the tool to the robot's palm with a fixed joint on request (/power_tool/grasp), only if the
 //    palm is at the tool's grasp frame (a real grasp, not a pick-up from a distance).
 //
-// Topics (gz):  in   /power_tool/motor (Double, rad/s, + = clockwise seen from behind the tool = drives the screw in)
+// Topics (gz):  in   /power_tool/motor (Double, rad/s, + = clockwise seen from behind the tool = tightens)
 //                    /power_tool/grasp (Boolean, true = attach, false = release)
 //                    /screw/drive_vel  (Double, rad/s manual drive; NaN = let go)
+//                    /screw/drive_bolt (Int32, the id of the bolt the manual drive turns)
 //               out  /power_tool/status (StringMsg, key=value pairs, 20 Hz)
-//                    /power_tool/poses  (StringMsg "name:x,y,z,qw,qx,qy,qz ...": palm, tool_grasp, tool_tip,
-//                                        screw_head, 20 Hz)
-//               status keys: attached contact aligned engaged motor chuck_w motor_torque screw_w manual_torque
-//                            thread_torque lateral angle_deg
-//                            axial phase_deg slide spin blocked robot event
+//                    /power_tool/poses  (StringMsg "name:x,y,z,qw,qx,qy,qz ...": palm, tool_grasp, tool_tip and,
+//                                        for checking only, truth_bolt_<id> = each head face; 20 Hz)
+//               status keys: attached contact aligned engaged bolt motor chuck_w chuck_angle motor_torque screw_w
+//                            manual_torque thread_torque lateral angle_deg axial phase_deg slide spin blocked slides
+//                            robot event   (bolt = id of the bolt reported on, -1 none; slides = id:slide,...)
 #include <gz/msgs/boolean.pb.h>
 #include <gz/msgs/double.pb.h>
+#include <gz/msgs/int32.pb.h>
 #include <gz/msgs/stringmsg.pb.h>
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -52,6 +62,7 @@
 #include <gz/sim/components/JointAxis.hh>
 #include <gz/sim/components/JointForceCmd.hh>
 #include <gz/sim/components/JointPosition.hh>
+#include <gz/sim/components/JointPositionReset.hh>
 #include <gz/sim/components/JointVelocity.hh>
 #include <gz/sim/components/JointVelocityCmd.hh>
 #include <gz/sim/components/Model.hh>
@@ -78,12 +89,25 @@ public:
     auto str = [&](const char *k, const std::string &d) { return _sdf->Get<std::string>(k, d).first; };
     auto num = [&](const char *k, double d) { return _sdf->Get<double>(k, d).first; };
     auto vec = [&](const char *k, const Vector3d &d) { return _sdf->Get<Vector3d>(k, d).first; };
-    screwModel = str("screw_model", "screw_nut_mechanism");
-    slideJointName = str("slide_joint", "screw_slide_joint");
-    spinJointName = str("spin_joint", "screw_spin_joint");
-    screwLinkName = str("screw_link", "screw_link");
+    boltModel = str("bolt_model", "bolted_flange");
+    sdf::ElementPtr own = _sdf->Clone();
+    for (sdf::ElementPtr e = own->HasElement("bolt") ? own->GetElement("bolt") : nullptr; e;
+         e = e->GetNextElement("bolt"))
+    {
+      Bolt b;
+      b.id = e->Get<int>("id", static_cast<int>(bolts.size())).first;
+      b.name = e->Get<std::string>("name", "bolt_" + std::to_string(b.id)).first;
+      b.initialSlide = e->Get<double>("initial_slide", 0.0).first;
+      bolts.push_back(b);
+    }
+    if (bolts.empty())
+    {
+      gzerr << "ScrewToolSystem: no <bolt> in the plugin's SDF\n";
+    }
+    else
+      driveBolt = bolts.front().id;
     headCollisionName = str("head_collision", "head_collision");
-    headFace = vec("head_face", Vector3d(-0.162, 0, 0));    // screw_link frame
+    headFace = vec("head_face", Vector3d(-0.012, 0, 0));    // bolt link frame
     screwAxis = vec("screw_axis", Vector3d(1, 0, 0)).Normalized();
     toolModel = str("tool_model", "power_tool");
     toolBaseLinkName = str("tool_base_link", "tool_base_link");
@@ -104,7 +128,7 @@ public:
     palmToGrasp = vec("palm_to_grasp", Vector3d(0.11, 0.045, 0));  // palm frame
     graspMaxDist = num("grasp_max_dist", 0.05);
     requireGrasp = _sdf->Get<bool>("require_grasp", true).first;  // false only for test rigs
-    pitch = num("pitch", 0.01);
+    pitch = num("pitch", 0.0025);
     lateralTol = num("lateral_tolerance", 0.006);
     angleTol = num("angle_tolerance_deg", 6.0) * GZ_PI / 180.0;
     axialTol = num("axial_tolerance", 0.006);
@@ -117,12 +141,16 @@ public:
     slideGain = num("slide_gain", 50.0);
     threadStiffness = num("thread_stiffness", 20.0);  // N m / rad: holds the spin to the slide (no back-driving)
     threadDamping = num("thread_damping", 0.05);
-    slideLower = num("slide_lower", -0.10);
-    slideUpper = num("slide_upper", 0.12);
+    holdStiffness = num("hold_stiffness", 300.0);  // N m / rad: a bolt at the end of its travel
+    holdDamping = num("hold_damping", 1.0);         // N m s / rad (damping * dt / ixx = 0.5 at 1 kHz)
+    holdMaxTorque = num("hold_max_torque", 20.0);
+    slideLower = num("slide_lower", -0.02);
+    slideUpper = num("slide_upper", 0.0);
 
     node.Subscribe("/power_tool/motor", &ScrewToolSystem::OnMotor, this);
     node.Subscribe("/power_tool/grasp", &ScrewToolSystem::OnGrasp, this);
     node.Subscribe("/screw/drive_vel", &ScrewToolSystem::OnDrive, this);
+    node.Subscribe("/screw/drive_bolt", &ScrewToolSystem::OnDriveBolt, this);
     statusPub = node.Advertise<gz::msgs::StringMsg>("/power_tool/status");
     posesPub = node.Advertise<gz::msgs::StringMsg>("/power_tool/poses");
   }
@@ -131,17 +159,17 @@ public:
   {
     if (_info.paused)
       return;
-    const double dt = std::chrono::duration<double>(_info.dt).count();
     const double now = std::chrono::duration<double>(_info.simTime).count();
     if (!Resolve(_ecm))
       return;
     double motorCmd, driveCmd, driveStamp;
-    int graspReq;
+    int graspReq, driveId;
     {
       std::lock_guard<std::mutex> lk(mtx);
       motorCmd = motor;
       driveCmd = drive;
       driveStamp = driveTime;
+      driveId = driveBolt;
       graspReq = graspRequest;
       graspRequest = -1;
       if (std::isnan(driveTime))
@@ -149,9 +177,6 @@ public:
     }
 
     // ---- poses
-    const Pose3d screwPose = gz::sim::worldPose(screwLink, _ecm);
-    const Vector3d face = screwPose.CoordPositionAdd(headFace);
-    const Vector3d sAxis = screwPose.Rot().RotateVector(screwAxis);
     Pose3d chuckPose, tipPose, toolGrasp, palmPose;
     Vector3d tip, tAxis;
     if (toolOk)
@@ -202,43 +227,74 @@ public:
     }
     const bool attached = attachEntity != kNullEntity;
 
-    // ---- contact between the bit and the screw head (physics contacts)
-    bool touching = false;
+    // ---- the socket against every bolt: across / along its axis, tilt; the bolt reported on is the one the
+    // socket is on (engaged), else the nearest across its axis
+    struct Rel { Vector3d face, axis; double lateral{1e9}, angle{GZ_PI}, axial{1e9}; Pose3d pose; };
+    std::vector<Rel> rel(bolts.size());
+    int active = -1;
+    for (size_t i = 0; i < bolts.size(); ++i)
+    {
+      Rel &r = rel[i];
+      r.pose = gz::sim::worldPose(bolts[i].link, _ecm);
+      r.face = r.pose.CoordPositionAdd(headFace);
+      r.axis = r.pose.Rot().RotateVector(screwAxis);
+      if (!toolOk)
+        continue;
+      r.angle = std::acos(std::clamp(tAxis.Dot(r.axis), -1.0, 1.0));
+      const Vector3d d = tip - r.face;
+      r.axial = -d.Dot(r.axis);                           // > 0: the socket bottom short of the head face
+      r.lateral = (d - r.axis * d.Dot(r.axis)).Length();  // distance from the bolt's axis
+      if (active < 0 || r.lateral < rel[active].lateral)
+        active = static_cast<int>(i);
+    }
+    if (engagedBolt >= 0 && engagedBolt < static_cast<int>(bolts.size()))
+      active = engagedBolt;  // stay with the bolt the socket is on while it is on it
+
+    // ---- contact between the socket and a bolt head (physics contacts)
+    int touched = -1;
     if (toolOk)
       for (Entity sc : socketCollisions)
       {
         auto *cs = _ecm.Component<comp::ContactSensorData>(sc);
         if (cs)
           for (const auto &c : cs->Data().contact())
-            if (headCollisions.count((Entity)c.collision1().id()) || headCollisions.count((Entity)c.collision2().id()))
+          {
+            auto h = headOwner.find((Entity)c.collision1().id());
+            if (h == headOwner.end())
+              h = headOwner.find((Entity)c.collision2().id());
+            if (h != headOwner.end())
             {
-              touching = true;
+              touched = h->second;
               break;
             }
-        if (touching)
+          }
+        if (touched >= 0)
           break;
       }
-    if (touching)
-      lastContact = now;
-    const bool contact = toolOk && now - lastContact <= contactHold;
-
-    // ---- the socket on the head: coaxial, seated (tip = socket bottom), hex phase
-    double lateral = 1e9, angle = GZ_PI, axial = 1e9, phase = 0;
-    if (toolOk)
+    if (touched >= 0)
     {
-      angle = std::acos(std::clamp(tAxis.Dot(sAxis), -1.0, 1.0));
-      const Vector3d d = tip - face;
-      axial = -d.Dot(sAxis);                           // > 0: the socket bottom short of the head face
-      lateral = (d - sAxis * d.Dot(sAxis)).Length();   // distance from the screw axis
+      lastContact = now;
+      lastContactBolt = touched;
+    }
+    const bool contact = toolOk && active >= 0 && lastContactBolt == active && now - lastContact <= contactHold;
+
+    // ---- the socket on the active bolt's head: coaxial, seated (tip = socket bottom), hex phase
+    double lateral = 1e9, angle = GZ_PI, axial = 1e9, phase = 0;
+    if (toolOk && active >= 0)
+    {
+      const Rel &r = rel[active];
+      lateral = r.lateral;
+      angle = r.angle;
+      axial = r.axial;
       // both hexagons have a flat normal along their link's +y: the angle from the head's to the socket's, about
-      // the screw axis, modulo one side (60 deg)
+      // the bolt axis, modulo one side (60 deg)
       auto flat = [&](const gz::math::Quaterniond &q) {
         Vector3d y = q.RotateVector(Vector3d::UnitY);
-        return (y - sAxis * y.Dot(sAxis)).Normalized();
+        return (y - r.axis * y.Dot(r.axis)).Normalized();
       };
-      const Vector3d yH = flat(screwPose.Rot()), yS = flat(chuckPose.Rot());
+      const Vector3d yH = flat(r.pose.Rot()), yS = flat(chuckPose.Rot());
       const double side = 2 * GZ_PI / hexSides;
-      phase = std::atan2(sAxis.Dot(yH.Cross(yS)), yH.Dot(yS));
+      phase = std::atan2(r.axis.Dot(yH.Cross(yS)), yH.Dot(yS));
       phase = phase - side * std::floor(phase / side + 0.5);
     }
     const bool aligned = lateral <= lateralTol && angle <= angleTol && std::abs(axial) <= axialTol;
@@ -253,42 +309,65 @@ public:
     else
       readySince = std::numeric_limits<double>::quiet_NaN();
     const bool engaged = !std::isnan(readySince) && now - readySince >= engageDelay;
+    engagedBolt = engaged ? active : -1;
 
-    // ---- screw state
-    const double s = JointValue<comp::JointPosition>(_ecm, slideJoint);
-    const double th = JointValue<comp::JointPosition>(_ecm, spinJoint);
-    const double w = JointValue<comp::JointVelocity>(_ecm, spinJoint);
-    const double sv = JointValue<comp::JointVelocity>(_ecm, slideJoint);
-    if (std::isnan(thetaZero))
-      thetaZero = th - s * 2 * GZ_PI / pitch;  // the thread phase at start
-
-    // ---- torque on the screw: only the manual drive (the tool turns it through the contacts)
-    double tauManual = 0;
-    const bool manual = !engaged && !std::isnan(driveCmd) && now - driveStamp < 0.5;
-    if (manual)
-      tauManual = std::clamp(manualGain * (driveCmd - w), -manualMaxTorque, manualMaxTorque);
-    // the thread works both ways: if the screw cannot advance (its head pushed against something), it cannot turn
-    const double thOfS = thetaZero + s * 2 * GZ_PI / pitch, wOfS = sv * 2 * GZ_PI / pitch;
-    const double tauThread = -threadStiffness * (th - thOfS) - threadDamping * (w - wOfS);
-    double tau = tauManual + tauThread;
-    const bool atIn = s >= slideUpper - 2e-4, atOut = s <= slideLower + 2e-4;
-    // which way it is being driven: the manual drive, or the motor through the socket on the head
-    const double push = manual ? tauManual : (engaged && motorOn) ? motorCmd : 0.0;
-    // blocked only while something pushes it further into the end; a drive the other way frees it at once
-    const bool blocked = (atIn && (push > 0 || (push == 0 && w > 1e-3))) ||
-                         (atOut && (push < 0 || (push == 0 && w < -1e-3)));
-    if (blocked)
-    {  // seated: the screw cannot turn further that way (a socket driving it stalls)
-      SetCmd<comp::JointVelocityCmd>(_ecm, spinJoint, 0.0);
-      tau = 0;
+    // ---- every bolt: thread, manual drive, ends of travel
+    const bool manualFresh = !std::isnan(driveCmd) && now - driveStamp < 0.5;
+    double aS = 0, aTh = 0, aW = 0, aManual = 0, aThread = 0;
+    bool aBlocked = false;
+    std::ostringstream slides;
+    slides.setf(std::ios::fixed);
+    slides.precision(4);
+    for (size_t i = 0; i < bolts.size(); ++i)
+    {
+      Bolt &b = bolts[i];
+      const double s = JointValue<comp::JointPosition>(_ecm, b.slide);
+      const double th = JointValue<comp::JointPosition>(_ecm, b.spin);
+      const double w = JointValue<comp::JointVelocity>(_ecm, b.spin);
+      const double sv = JointValue<comp::JointVelocity>(_ecm, b.slide);
+      const bool socketOn = engaged && active == static_cast<int>(i);
+      // torque on the bolt: only the manual drive (the tool turns it through the contacts)
+      double tauManual = 0;
+      const bool manual = manualFresh && b.id == driveId && !socketOn;
+      if (manual)
+        tauManual = std::clamp(manualGain * (driveCmd - w), -manualMaxTorque, manualMaxTorque);
+      // the thread works both ways: if the bolt cannot advance (its head pushed against something), it cannot
+      // turn. The thread phase: spin = slide * 2 pi / pitch (the start positions are set that way)
+      const double thOfS = s * 2 * GZ_PI / pitch, wOfS = sv * 2 * GZ_PI / pitch;
+      const double tauThread = -threadStiffness * (th - thOfS) - threadDamping * (w - wOfS);
+      double tau = tauManual + tauThread;
+      const bool atIn = s >= slideUpper - 2e-4, atOut = s <= slideLower + 2e-4;
+      // which way it is being driven: the manual drive, or the motor through the socket on the head
+      const double push = manual ? tauManual : (socketOn && motorOn) ? motorCmd : 0.0;
+      // blocked only while something pushes it further into the end; a drive the other way frees it at once
+      const bool blocked = (atIn && (push > 0 || (push == 0 && w > 1e-3))) ||
+                           (atOut && (push < 0 || (push == 0 && w < -1e-3)));
+      if (blocked)
+      {  // tight (or fully out): the bolt cannot turn further that way (a socket driving it stalls). Held where
+         // it stopped by a stiff torque (PD, stable at 1 kHz with the bolt's axial inertia). Not a velocity command:
+         // gz-sim's physics ignores one while the joint also has a force command, and adding / removing the two
+         // commands as the bolt toggled between held and free (every step right after a stall) went with another
+         // bolt being driven now and then.
+        if (std::isnan(b.hold))
+          b.hold = th;
+        tau = std::clamp(-holdStiffness * (th - b.hold) - holdDamping * w, -holdMaxTorque, holdMaxTorque);
+      }
+      else
+        b.hold = std::numeric_limits<double>::quiet_NaN();
+      SetCmd<comp::JointForceCmd>(_ecm, b.spin, tau);
+      // the thread: slide follows spin
+      SetCmd<comp::JointVelocityCmd>(_ecm, b.slide, w * pitch / (2 * GZ_PI) + slideGain * (th * pitch / (2 * GZ_PI) - s));
+      if (static_cast<int>(i) == active)
+      {
+        aS = s;
+        aTh = th;
+        aW = w;
+        aManual = tauManual;
+        aThread = tauThread;
+        aBlocked = blocked;
+      }
+      slides << (i ? "," : "") << b.id << ":" << s;
     }
-    else if (_ecm.Component<comp::JointVelocityCmd>(spinJoint))
-      _ecm.RemoveComponent<comp::JointVelocityCmd>(spinJoint);
-    SetCmd<comp::JointForceCmd>(_ecm, spinJoint, tau);
-
-    // ---- the thread: slide follows spin
-    const double sWant = (th - thetaZero) * pitch / (2 * GZ_PI);
-    SetCmd<comp::JointVelocityCmd>(_ecm, slideJoint, w * pitch / (2 * GZ_PI) + slideGain * (sWant - s));
 
     // ---- the motor: a DC motor's torque-speed line, torque = gain * (w_cmd - w_chuck), capped at
     // +-motor_max_torque: no-load speed w_cmd, stall torque gain * w_cmd (1.6 N m at 1 rev/s), and a command of 0
@@ -296,11 +375,12 @@ public:
     // the tool body. Explicit, so the chuck's axial inertia (drive train, world file) keeps gain * dt / ixx < 1.
     // (Not a velocity command: in DART that is a constraint, and with the grasp joint holding the tool it set the
     // held tool shaking. Nor joint damping: with the chuck alone light, DART's implicit damping per step is far
-    // from d * w once contacts couple it to the screw, and the motor came out ~10x too weak.)
-    double chuckW = 0, tauMotor = 0;
+    // from d * w once contacts couple it to the bolt, and the motor came out ~10x too weak.)
+    double chuckW = 0, chuckAngle = 0, tauMotor = 0;
     if (toolOk)
     {
       chuckW = JointValue<comp::JointVelocity>(_ecm, chuckJoint);
+      chuckAngle = JointValue<comp::JointPosition>(_ecm, chuckJoint);
       tauMotor = std::clamp(motorGain * (motorCmd - chuckW), -motorMaxTorque, motorMaxTorque);
       SetCmd<comp::JointForceCmd>(_ecm, chuckJoint, tauMotor);
     }
@@ -318,12 +398,13 @@ public:
         gm0 = graspMsgs[0];
         gm1 = graspMsgs[1];
       }
-      o << "grasp_msgs=" << gm1 << "/" << gm0 << " attached=" << attached << " contact=" << contact << " aligned=" << aligned << " engaged=" << engaged
-        << " motor=" << motorCmd << " chuck_w=" << chuckW << " motor_torque=" << tauMotor << " screw_w=" << w << " manual_torque=" << tauManual << " thread_torque=" << tauThread
-        << " lateral=" << lateral << " angle_deg=" << angle * 180 / GZ_PI << " axial=" << axial
-        << " phase_deg=" << phase * 180 / GZ_PI
-        << " slide=" << s << " spin=" << th << " blocked=" << blocked << " robot=" << robotName
-        << " event=" << lastEvent;
+      o << "grasp_msgs=" << gm1 << "/" << gm0 << " attached=" << attached << " contact=" << contact
+        << " aligned=" << aligned << " engaged=" << engaged << " bolt=" << (active >= 0 ? bolts[active].id : -1)
+        << " motor=" << motorCmd << " chuck_w=" << chuckW << " chuck_angle=" << chuckAngle
+        << " motor_torque=" << tauMotor << " screw_w=" << aW << " manual_torque=" << aManual
+        << " thread_torque=" << aThread << " lateral=" << lateral << " angle_deg=" << angle * 180 / GZ_PI
+        << " axial=" << axial << " phase_deg=" << phase * 180 / GZ_PI << " slide=" << aS << " spin=" << aTh
+        << " blocked=" << aBlocked << " slides=" << slides.str() << " robot=" << robotName << " event=" << lastEvent;
       gz::msgs::StringMsg sm;
       sm.set_data(o.str());
       statusPub.Publish(sm);
@@ -342,7 +423,9 @@ public:
         add("tool_grasp", toolGrasp);
         add("tool_tip", tipPose);
       }
-      add("screw_head", Pose3d(face, screwPose.Rot()));
+      // the true head faces, for checking the robot's own estimates (it finds the bolts by their markers)
+      for (size_t i = 0; i < bolts.size(); ++i)
+        add("truth_bolt_" + std::to_string(bolts[i].id), Pose3d(rel[i].face, rel[i].pose.Rot()));
       gz::msgs::StringMsg pm;
       pm.set_data(ps.str());
       posesPub.Publish(pm);
@@ -387,21 +470,37 @@ private:
 
   bool Resolve(gz::sim::EntityComponentManager &_ecm)
   {
-    if (screwLink == kNullEntity)
+    if (!boltsOk)
     {
-      Entity m = _ecm.EntityByComponents(comp::Model(), comp::Name(screwModel));
+      if (bolts.empty())
+        return false;
+      Entity m = _ecm.EntityByComponents(comp::Model(), comp::Name(boltModel));
       if (m == kNullEntity)
         return false;
       gz::sim::Model model(m);
-      slideJoint = model.JointByName(_ecm, slideJointName);
-      spinJoint = model.JointByName(_ecm, spinJointName);
-      screwLink = model.LinkByName(_ecm, screwLinkName);
-      if (slideJoint == kNullEntity || spinJoint == kNullEntity || screwLink == kNullEntity)
+      for (Bolt &b : bolts)
       {
-        screwLink = kNullEntity;
-        return false;
+        b.slide = model.JointByName(_ecm, b.name + "_slide_joint");
+        b.spin = model.JointByName(_ecm, b.name + "_spin_joint");
+        b.link = model.LinkByName(_ecm, b.name + "_link");
+        if (b.slide == kNullEntity || b.spin == kNullEntity || b.link == kNullEntity)
+        {
+          gzerr << "ScrewToolSystem: bolt " << b.name << " not found in model " << boltModel << "\n";
+          bolts.clear();
+          return false;
+        }
       }
-      headCollisions = CollisionsOf(_ecm, screwLink, headCollisionName);
+      headOwner.clear();
+      for (size_t i = 0; i < bolts.size(); ++i)
+      {
+        for (Entity c : CollisionsOf(_ecm, bolts[i].link, headCollisionName))
+          headOwner[c] = static_cast<int>(i);
+        // the start position, on the thread: spin = slide * 2 pi / pitch
+        const double s = std::clamp(bolts[i].initialSlide, slideLower, slideUpper);
+        _ecm.SetComponentData<comp::JointPositionReset>(bolts[i].slide, {s});
+        _ecm.SetComponentData<comp::JointPositionReset>(bolts[i].spin, {s * 2 * GZ_PI / pitch});
+      }
+      boltsOk = true;
     }
     if (!toolOk)
     {
@@ -468,6 +567,11 @@ private:
     graspRequest = _m.data() ? 1 : 0;
     ++graspMsgs[graspRequest];
   }
+  void OnDriveBolt(const gz::msgs::Int32 &_m)
+  {
+    std::lock_guard<std::mutex> lk(mtx);
+    driveBolt = _m.data();
+  }
   void OnDrive(const gz::msgs::Double &_m)
   {
     std::lock_guard<std::mutex> lk(mtx);
@@ -476,7 +580,15 @@ private:
   }
 
   // parameters
-  std::string screwModel, slideJointName, spinJointName, screwLinkName, headCollisionName;
+  struct Bolt
+  {
+    int id{0};
+    std::string name;
+    double initialSlide{0};
+    double hold{std::numeric_limits<double>::quiet_NaN()};  // spin angle it is held at (blocked), NaN = free
+    Entity slide{kNullEntity}, spin{kNullEntity}, link{kNullEntity};
+  };
+  std::string boltModel, headCollisionName;
   std::string toolModel, toolBaseLinkName, toolBodyLinkName, chuckJointName, chuckLinkName, socketCollisionPrefix;
   int hexSides{6};
   std::string robotPrefix, palmLinkName, palmParentName;
@@ -484,13 +596,15 @@ private:
   Vector3d headFace, screwAxis, tipOffset, toolAxis, palmToGrasp;
   Pose3d graspFrame;
   bool requireGrasp{true};
-  double graspMaxDist{0.05}, pitch{0.01}, lateralTol{0.006}, angleTol{0.1}, axialTol{0.006}, contactHold{0.05};
+  double graspMaxDist{0.05}, pitch{0.0025}, lateralTol{0.006}, angleTol{0.1}, axialTol{0.006}, contactHold{0.05};
   double engageDelay{0.1}, manualGain{0.05}, manualMaxTorque{1.5}, motorGain{0.25}, motorMaxTorque{2.0};
-  double slideGain{50}, slideLower{-0.1}, slideUpper{0.12}, threadStiffness{20}, threadDamping{0.05};
+  double slideGain{50}, slideLower{-0.02}, slideUpper{0.0}, threadStiffness{20}, threadDamping{0.05};
+  double holdStiffness{300}, holdDamping{1.0}, holdMaxTorque{20};
 
   // entities
-  Entity slideJoint{kNullEntity}, spinJoint{kNullEntity}, screwLink{kNullEntity};
-  std::set<Entity> headCollisions;
+  std::vector<Bolt> bolts;
+  bool boltsOk{false};
+  std::map<Entity, int> headOwner;  // head collision -> index in bolts
   std::vector<Entity> socketCollisions;
   Entity toolBaseLink{kNullEntity}, toolBodyLink{kNullEntity}, chuckLink{kNullEntity}, chuckJoint{kNullEntity};
   Entity robotModel{kNullEntity}, palmLink{kNullEntity};
@@ -499,14 +613,14 @@ private:
   std::string robotName{"none"}, lastEvent{"none"};
 
   // state
-  double thetaZero{std::numeric_limits<double>::quiet_NaN()};
   double lastContact{-1e9}, lastPublish{-1e9};
+  int lastContactBolt{-1}, engagedBolt{-1};
   double readySince{std::numeric_limits<double>::quiet_NaN()};
 
   // commands (transport thread)
   std::mutex mtx;
   double motor{0}, drive{std::numeric_limits<double>::quiet_NaN()}, driveTime{-1e9};
-  int graspRequest{-1};
+  int graspRequest{-1}, driveBolt{0};
   long graspMsgs[2]{0, 0};  // received grasp requests: [false, true]
 
   gz::transport::Node node;

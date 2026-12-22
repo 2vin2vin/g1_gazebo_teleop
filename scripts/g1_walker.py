@@ -5,6 +5,7 @@ The policy is the smooth-gait G1 velocity policy trained in Isaac Lab (Unitree's
 waist only, arms held). It needs nothing but numpy: the weights are in policy/g1_smooth_policy.npz.
 
   in    /g1/joint_states  (from Gazebo)    /g1/imu  (pelvis IMU)    /cmd_vel  (Twist: x, y, yaw rate)
+        /g1/arm_targets   (JointState: arm joint targets from another node; waist joints too with fixed_base)
   out   /g1/<joint>/cmd   Float64 position targets for the 29 body joints, held by Gazebo's PD controllers
 
   obs (410)  5-step history of: pelvis angular velocity x0.2, projected gravity, command (vx, vy, wz), 29 joint
@@ -116,8 +117,10 @@ class G1Walker(Node):
         self.dq = np.array([m.velocity[idx[n]] for n in BODY_JOINTS]) if m.velocity else np.zeros(len(BODY_JOINTS))
 
     def on_arm_targets(self, m):
+        # arm joints; with the pelvis mounted (fixed_base) also the waist (power_tool_task.py leans the torso back
+        # to look at the flange with the D435). Walking, the policy owns the waist: a waist target is ignored there.
         self.arm_override = {n: p for n, p in zip(m.name, m.position) if n in BODY_JOINTS
-                             and BODY_JOINTS.index(n) in ARM_IDS}
+                             and (BODY_JOINTS.index(n) in ARM_IDS or (self.fixed_base and n.startswith("waist_")))}
 
     def on_imu(self, m):
         # Gazebo keeps publishing a removed robot's IMU, frozen; frame_id ("<model>/pelvis/imu") tells them apart
@@ -183,7 +186,7 @@ class G1Walker(Node):
             pub.publish(Float64(data=float(t)))
 
     def tick(self):
-        if self.fixed_base:  # legs and waist hold the stance; arms hang (or follow /g1/arm_targets)
+        if self.fixed_base:  # legs and waist hold the stance; arms hang (or follow /g1/arm_targets, waist too)
             targets = self.hold.copy()
             for n, p in self.arm_override.items():
                 targets[BODY_JOINTS.index(n)] = p

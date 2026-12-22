@@ -6,5 +6,5 @@ Gazebo world files: the environment the robot works in.
 
 | File | What it is |
 |---|---|
-| [`warehouse_floor.sdf`](warehouse_floor.sdf.md) | The bay, 3 tables, screw-and-nut mechanism with its ArUco marker, power tool, plugin settings |
-| `materials/textures/aruco_4x4_50_id0.png` | The marker image (OpenCV `DICT_4X4_50`, ID 0, 600 px); the world file loads it by a path relative to itself |
+| [`warehouse_floor.sdf`](warehouse_floor.sdf.md) | The bay, 3 tables, the bolted flange with an ArUco marker per bolt, power tool, plugin settings |
+| `materials/textures/aruco_4x4_50_id0.png` … `id5.png` | The marker images (OpenCV `DICT_4X4_50`, IDs 0–5, 600 px); the world file loads them by a path relative to itself |
